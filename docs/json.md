@@ -29,18 +29,18 @@ They need Python 3.9 or newer and herdr, like the popup, but not fzf.
 
 **The popup's config and state.** Inside herdr, the plugin's directories come in
 `HERDR_PLUGIN_CONFIG_DIR` and `HERDR_PLUGIN_STATE_DIR`. A program started outside herdr does not
-have them, so these three commands use herdr's directories for this plugin when they exist:
-`$XDG_CONFIG_HOME/herdr/plugins/config/trustxai.switchboard` and
+have them. When neither is set and herdr has a directory for this plugin, these three commands
+take both from herdr's layout: `$XDG_CONFIG_HOME/herdr/plugins/config/trustxai.switchboard` and
 `$XDG_STATE_HOME/herdr/plugins/trustxai.switchboard` (`~/.config` and `~/.local/state` when the
 XDG variables are not set). So they use the popup's `config.toml` (refresh intervals, labels, the
-jump's keys) and the popup's record of what you have seen. Set either variable to use another
-directory.
+jump's keys) and the popup's record of what you have seen. They keep that to themselves: the
+programs they start do not get those variables. Set the variables to use other directories.
 
-**They do not change the popup's state.** `--rows --json` and `--watch --json` never write
-`recency.json`, the snapshot cache or the popup's acks. They read them at the start, so `done`
-and the order match what the popup would show. `--watch --json` also picks up what a popup saves
-later. `--goto` writes one thing, the same record the popup's Enter makes for the tab you pick
-(see below).
+**They do not change the popup's state.** Only the popup writes `recency.json`, its record of
+what you have seen. `--rows --json` and `--watch --json` never write it, the snapshot cache, the
+popup's acks or the picks file below. They read them, so `done` and the order match what the popup
+would show; `--watch --json` also picks up what a popup saves later. `--goto` writes one thing: a
+line in the picks file (see below).
 
 **Trying them without herdr.** `--demo` works with all three and uses the bundled fixtures:
 `python3 bin/switchboard --demo --watch --json`, or `--demo --goto <id>`, which prints what it
@@ -51,8 +51,10 @@ would have run.
 Reads this machine and every enabled saved machine in parallel, with the same timeouts as the
 popup, prints one document and exits 0. A saved machine that does not answer in time is `down`.
 
-If this machine's herdr does not answer, it prints the document with `error` set and no rows, and
-exits 1. The saved machines are not read then, so they show as `pending`.
+It reads the list of saved machines and this machine's state at the same time. If this machine's
+herdr does not answer, it prints the document with `error` set and no rows, and exits 1. The
+saved machines are not read then: those it could still list show as `pending`, and usually there
+are none, since the list comes from the same herdr.
 
 ## `--watch --json`
 
@@ -70,6 +72,9 @@ and keeps running.
   popup. The list of saved machines (`herdr machine list`) is read again every 60 seconds.
 - **When this machine's herdr stops answering**, the stream goes on. Each line keeps the last rows,
   `error` says what failed, and this machine's state turns `stale`. It keeps trying.
+- **Rows older than `cache_max_age`** (30 minutes by default) go: a saved machine shown from the
+  popup's saved copy, or whose reads keep failing, turns `down` with no rows once its rows are
+  that old, until it answers again.
 - **It exits with status 0** on SIGTERM, SIGINT or SIGHUP; when its standard output is closed
   (the reader went away); and, when its standard input is a pipe, when that pipe is closed. So a
   parent that holds the pipe and dies takes the stream with it. Standard input that is not a pipe
@@ -83,17 +88,18 @@ there a piece of work stays `done` until one of these happens:
 - herdr turned it from `done` to idle;
 - on a machine without the plugin, that machine's focus left the tab it finished in;
 - a popup counted it as seen (the stream reads that from `recency.json` when it changes);
+- `--goto` picked its row (the stream reads the picks file when it changes);
 - the reader says it was picked, as below.
 
-**Saying a row was picked.** After a click (a `--goto`), the reader can write one line to the
-stream's standard input:
+**Saying a row was picked.** `--goto` already records the pick, and the stream reads it within a
+second. A reader that wants it at once can also write one line to the stream's standard input:
 
 ```json
 {"ack": "<row id>"}
 ```
 
 What finished in that row's tab then counts as seen in this stream, as after Enter in the popup.
-It is not written anywhere; `--goto` records the popup's copy. Other lines are ignored.
+It is not written anywhere. Other lines are ignored.
 
 ## The document
 
@@ -142,7 +148,7 @@ Each machine has:
 | --- | --- |
 | `id` | `""` for this machine; else the saved machine's id |
 | `label` | its name, as the popup shows it |
-| `state` | `ok`; `pending`, not answered yet; `stale`, the rows shown are older (from the popup's saved copy, or its last read failed); `down`, it never answered |
+| `state` | `ok`; `pending`, not answered yet; `stale`, the rows shown are older (from the popup's saved copy, or its last read failed); `down`, no rows to show: it never answered, or its rows passed `cache_max_age` |
 | `age` | how old the rows are when `state` is `stale`, as the popup writes it (`40 s`, `3 min`); else `null` |
 
 The rows come in the popup's order: blocked, done, working, idle, unknown, then terminals.
@@ -183,12 +189,14 @@ window, usually the Mac in front of you, with an `id` from the same machine's `-
   for a row of any machine, this one included: the popup's
   [cross-machine jump](../README.md#jump-to-another-machine), typed into that window from here.
   The window then shows that pane even when it was showing another machine. Before typing, it
-  reads every machine once (for at most 3 seconds) to find a query only that pane matches in the
-  navigator. If a machine has not answered by then, the pane takes a temporary name instead, as in
-  the popup. A pane that is no longer on its machine is not typed for. `method` is `jump`.
-- **Otherwise** (not macOS, no herdr window in Ghostty, other keys, `[jump] enabled = false`), or
-  when the row's machine did not answer in those 3 seconds, the focus goes through herdr's API, as
-  the popup's Enter does with the jump off:
+  reads every machine once, to find a query only that pane matches in the navigator: it waits up
+  to 3 seconds for the row's own machine and half a second more for the others, and a read still
+  running then is stopped. If a machine has not answered by then, the pane takes a temporary name
+  instead, as in the popup. A pane that is no longer on its machine is not typed for. `method` is
+  `jump`.
+- **Otherwise** (not macOS, no herdr window in Ghostty, other keys, `[jump] enabled = false`),
+  when the row's machine did not answer in those 3 seconds, or when the jump would not type, the
+  focus goes through herdr's API, as the popup's Enter does with the jump off:
   - a row of this machine: `herdr agent focus` (`tab focus` for a terminal) on this machine,
     `method` `local`;
   - a row of another machine: the same on that machine, `method` `focus`.
@@ -196,8 +204,14 @@ window, usually the Mac in front of you, with an `id` from the same machine's `-
 When the herdr window in Ghostty was found, it also brings that Ghostty window to the front. macOS
 may ask once for permission to let the program control Ghostty.
 
-Once it worked, it records the tab as picked in the popup's `recency.json`, as the popup's Enter
-does, so the popup does not show that work as `done` afterwards. That is all it writes.
+Once it worked, it records the tab as picked, so neither the popup nor `--watch --json` shows that
+work as `done` afterwards. It does not touch `recency.json`, which the popup may be writing at the
+same moment: it appends one line to `picks` in the state directory, with the machine, the tab and
+the change count of each agent in that tab as it read them. The popup takes that file in (it
+renames it away, reads it and removes it) and keeps the picks in its record; `--watch --json`
+applies new lines and leaves the file alone. A pick counts only the work it saw, never a later
+one, and lines older than a day are ignored. That line is all it writes, and it comes after the
+result line. For a machine that did not answer the jump's read in time, nothing is recorded.
 
 It prints one line and exits 0 when it worked, 1 when it did not:
 

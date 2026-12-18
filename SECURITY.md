@@ -280,6 +280,9 @@ when it exists (see the last section).
   and the counter at which herdr last reported it done; per machine, the tab that was focused at
   the last read; the sizes of the last windows the popup was opened from; and when a popup last
   read each machine.
+- **`picks`**: one line per row picked with `--goto` (see the last section): when, the machine,
+  the tab and the change counter of each agent in it, and a random id. The popup takes the file
+  in and removes it; `--goto` trims it to its recent lines when it grows past 64 KB.
 - **`drawn-<id>.lock` and `watch-<id>.lock`**, the locks of the hook above, one pair per herdr
   server (`<id>` is a hash of its socket path); `watch-<id>.lock` holds the watcher's process
   id. **`drawn-<id>.err`**: that watcher's last error, one line (time, where, the error's type
@@ -421,8 +424,8 @@ window, starts them on the machine whose rows it shows, usually the Mac in front
 `herdr api snapshot` and `herdr machine list --json`, and the snapshot of each enabled saved
 machine over ssh or `herdr --machine`, as described above. `--watch --json` repeats them while it
 runs: this machine every second, each saved machine every few seconds, and the machine list every
-minute. They read `recency.json` and the snapshot cache in the state directory and never write
-them, or anything else there. They focus, rename and type nothing, and start no jump. They print
+minute. They read `recency.json`, the snapshot cache and the picks file in the state directory and
+never write them, or anything else there. They focus, rename and type nothing, and start no jump. They print
 the rows on their standard output, so whoever reads it gets what the popup shows: the labels,
 titles and working directories of the panes on every saved machine. When its standard input is a
 pipe, `--watch --json` reads it: a line `{"ack": "<row id>"}` changes only that process's memory,
@@ -434,7 +437,8 @@ Ghostty on this machine (`ps`, as the jump's helper does). Then:
 
 - With that window, the jump on, and the window's keys those of `[jump]` (checked as the helper
   checks them: the window's environment, its config file and `herdr config check`), it reads every
-  machine once, as above, for at most 3 seconds. Then it runs `osascript` to focus that terminal
+  machine once, as above: up to 3 seconds for the row's machine and half a second more for the
+  others, after which a read still running is killed. Then it runs `osascript` to focus that terminal
   and bring its Ghostty window and Ghostty to the front (`focus` and `activate`; nothing is typed
   by that script). Then it does the jump's typing, here on this machine: `osascript` sends that
   terminal herdr's prefix and navigator key (`[jump] prefix` and `goto`), `/`, a query that matches
@@ -444,8 +448,8 @@ Ghostty on this machine (`ps`, as the jump's helper does). Then:
   focus the pane on its machine (`herdr agent focus`, or `herdr tab focus` for a terminal). This
   applies to rows of this machine too, so the window switches to them while it shows another
   machine. A pane that is no longer on its machine is not typed for.
-- Otherwise (not macOS, no such window, other keys, or `[jump] enabled = false`), and when the
-  row's machine did not answer in those 3 seconds: `herdr agent focus` (`herdr tab focus` for a
+- Otherwise (not macOS, no such window, other keys, or `[jump] enabled = false`), when the row's
+  machine did not answer in those 3 seconds, or when the jump refused to type: `herdr agent focus` (`herdr tab focus` for a
   terminal) on the row's machine, locally, or over ssh or `herdr --machine` as above. When the
   window was found, the same `osascript` brings Ghostty to the front. So with the jump off it still
   looks for the window and brings it forward, and types nothing.
@@ -453,16 +457,19 @@ Ghostty on this machine (`ps`, as the jump's helper does). Then:
 The program that runs `--goto` needs macOS's Automation permission to control Ghostty; macOS asks
 for it the first time. `--goto` never connects to the Mac of a window the way the popup's jump
 does: it runs on that Mac, and its only ssh connections are the reads and focuses of your saved
-machines. After a focus that worked, it records the chosen tab in `recency.json`, as the popup's
-Enter does (what finished there counts as seen); it writes nothing else. It prints one line of
-JSON with the result.
+machines. It prints one line of JSON with the result. After a focus that worked, it records the
+chosen tab so that what finished there counts as seen: it appends one line to `picks` in the state
+directory (above), created 0600 and never through a symlink. It does not write `recency.json`,
+which only the popup writes; the popup takes the picks in, and `--watch --json` reads them. For a
+machine that did not answer in time nothing is recorded. It writes nothing else.
 
 **Outside herdr, the popup's config and state.** When `HERDR_PLUGIN_CONFIG_DIR` and
 `HERDR_PLUGIN_STATE_DIR` are not set, these three use herdr's own directories for the plugin when
-they exist (`${XDG_CONFIG_HOME:-~/.config}/herdr/plugins/config/trustxai.switchboard` and
-`${XDG_STATE_HOME:-~/.local/state}/herdr/plugins/trustxai.switchboard`). So they read the popup's
-`config.toml` (the jump's keys and settings included), and `--goto` writes its record into the
-popup's `recency.json`.
+herdr has either one (`${XDG_CONFIG_HOME:-~/.config}/herdr/plugins/config/trustxai.switchboard` and
+`${XDG_STATE_HOME:-~/.local/state}/herdr/plugins/trustxai.switchboard`), both from that layout,
+for that process only: nothing they start inherits them. So they read the popup's `config.toml`
+(the jump's keys and settings included), and `--goto` appends its picks where the popup reads
+them.
 
 ## Out of scope
 

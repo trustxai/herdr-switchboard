@@ -281,7 +281,8 @@ python3 bin/switchboard --goto 'server|a|w1:p3|w1:t2'   # go to that row, as Ent
   while it shows another machine; otherwise it is focused through herdr on its machine. Either way,
   the Ghostty window running herdr comes to the front. It prints one JSON line with what it did.
 - These modes never write the popup's state. Outside herdr they read the popup's config and state
-  from herdr's directories for the plugin. `--goto` records the tab you picked, as Enter does.
+  from herdr's directories for the plugin. `--goto` notes the tab you picked in a small file that
+  the popup takes in, so that work does not stay `done`.
 
 [docs/json.md](docs/json.md) has the format, versioned as `switchboard-rows/1`, and every rule.
 All three work with `--demo`.
