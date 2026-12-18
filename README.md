@@ -32,6 +32,9 @@ needs you.
   typing on, even when the pane lives elsewhere.
 - **Terminals too.** Shells without an agent are listed, and `ctrl-t` switches to just them.
   The interface is in English or Spanish.
+- **For other programs.** `--rows --json` and `--watch --json` give the same rows as JSON, and
+  `--goto` goes to one as Enter does, so a floating window or a status bar can show them
+  ([below](#the-rows-in-another-program)).
 
 ![Opening the popup, filtering by a machine name, moving to another agent so the preview changes, copying its last reply, and Enter](docs/assets/demo.gif)
 
@@ -256,6 +259,32 @@ the keystrokes do not arrive.
 and anyone who controls the account running the herdr server can then type into your terminal.
 Read the jump section of [SECURITY.md](SECURITY.md). To turn the jump off, set `enabled = false`
 under `[jump]`; the server then never connects back to your Mac for it.
+
+## The rows in another program
+
+Another program, such as a floating window that stays on screen while you work elsewhere, can
+show the popup's rows and send you to one, without fzf:
+
+```sh
+python3 bin/switchboard --rows --json            # the rows once, as one JSON document
+python3 bin/switchboard --watch --json           # a document per line, each time the rows change
+python3 bin/switchboard --goto 'server|a|w1:p3|w1:t2'   # go to that row, as Enter does
+```
+
+- The rows are the popup's: every saved machine, the same order, and the same `done`. The program
+  draws them as they come and passes a row's `id` back to `--goto`.
+- `--watch --json` refreshes like the popup (this machine every second, each saved machine every
+  3 s), prints a line only when something changed, plus a heartbeat every 30 s, and ends when its
+  reader goes away (closed output, a closed pipe on its input, or a signal).
+- `--goto` runs on the Mac of your herdr window. A row of this machine is focused here; a row of
+  another machine goes through the [jump](#jump-to-another-machine) when it can, and is focused on
+  its machine otherwise. Either way, the Ghostty window running herdr comes to the front. It prints
+  one JSON line with what it did.
+- These modes never write the popup's state. Outside herdr they read the popup's config and state
+  from herdr's directories for the plugin. `--goto` records the tab you picked, as Enter does.
+
+[docs/json.md](docs/json.md) has the format, versioned as `switchboard-rows/1`, and every rule.
+All three work with `--demo`.
 
 ## Configuration
 

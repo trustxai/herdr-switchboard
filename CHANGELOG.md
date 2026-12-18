@@ -7,6 +7,23 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The rows for other programs, such as a floating window or a status bar. `switchboard --rows
+  --json` prints them once as a JSON document (`switchboard-rows/1`, described in
+  [docs/json.md](docs/json.md)): every saved machine with its state, and every row already in the
+  popup's order, with the popup's `done`. `switchboard --watch --json` prints a document per line
+  each time the rows change, with the popup's refresh and a heartbeat every 30 seconds, and exits
+  when its reader goes away. A line `{"ack": "<row id>"}` on its standard input counts that row as
+  seen in the stream. Neither writes the popup's state, and the stream takes no tab as in front
+  of you.
+- `switchboard --goto <row id>` goes to a row as Enter does, for such a program: it focuses a row
+  of this machine, and on macOS takes the herdr window in Ghostty to another machine's row through
+  the jump (otherwise it focuses that row on its machine), bringing that Ghostty window to the
+  front. It prints one JSON line with what it did.
+- Outside herdr, these three commands read the popup's config and state from herdr's directories
+  for the plugin, so their labels, keys and `done` are the popup's.
+
 ## [0.2.1] - 2026-11-17
 
 ### Fixed
