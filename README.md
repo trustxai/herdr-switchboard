@@ -276,10 +276,10 @@ python3 bin/switchboard --goto 'server|a|w1:p3|w1:t2'   # go to that row, as Ent
 - `--watch --json` refreshes like the popup (this machine every second, each saved machine every
   3 s), prints a line only when something changed, plus a heartbeat every 30 s, and ends when its
   reader goes away (closed output, a closed pipe on its input, or a signal).
-- `--goto` runs on the Mac of your herdr window. A row of this machine is focused here; a row of
-  another machine goes through the [jump](#jump-to-another-machine) when it can, and is focused on
-  its machine otherwise. Either way, the Ghostty window running herdr comes to the front. It prints
-  one JSON line with what it did.
+- `--goto` runs on the Mac of your herdr window. A row goes through the
+  [jump](#jump-to-another-machine) when it can, whatever its machine, so the window shows it even
+  while it shows another machine; otherwise it is focused through herdr on its machine. Either way,
+  the Ghostty window running herdr comes to the front. It prints one JSON line with what it did.
 - These modes never write the popup's state. Outside herdr they read the popup's config and state
   from herdr's directories for the plugin. `--goto` records the tab you picked, as Enter does.
 

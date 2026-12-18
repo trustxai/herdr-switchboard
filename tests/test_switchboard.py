@@ -176,10 +176,11 @@ What it has to get right, and how it fails otherwise:
    piece of work finished in the focused tab stays done there, while --rows counts it as seen.
    The watcher loads the cache and recency.json, takes what a popup saves later (at the same
    seq), and an {"ack": ...} line on its stdin counts a row as seen in that stream only.
-65. --goto: a local row focuses through the local herdr; another machine's row jumps through the
-   herdr window in Ghostty (after bringing it forward) when its keys are [jump]'s, renaming the
-   pane only when its query is not unique, and otherwise focuses it on its machine; one JSON
-   line, exit 0 or 1, never fzf actions; a pane that left is not typed for.
+65. --goto: a row of any machine, this one included, jumps through the herdr window in Ghostty
+   (after bringing it forward) when its keys are [jump]'s, renaming the pane only when its query
+   is not unique; otherwise a local row is focused through the local herdr and another machine's
+   on its machine; one JSON line, exit 0 or 1, never fzf actions; a pane that left is not typed
+   for.
 66. Outside herdr, the JSON modes read the popup's config and state directories; --rows keeps its
    own. --watch and --goto without what they need print the usage and exit 2.
 
@@ -6320,12 +6321,40 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
         sb.ghostty_window = lambda ps_text=None, atime=None: None
         rc, doc = goto_in("m1|a|w1:p1|w1:t1")
         check("goto-no-window-focuses", rc == 0 and doc["method"] == "focus" and not osa65(), doc)
-        # A local row with a window: the local focus, and the window comes forward.
+        # A local row with that window: the jump too, so the window goes to this machine's pane
+        # even while it shows another machine. w1:p1 is also a pane of m1 and has no title: a
+        # temporary name, given and restored on this machine, then the focus here.
         sb.ghostty_window = lambda ps_text=None, atime=None: (60526, "/dev/ttys000", ["herdr"])
+        calls65(d)
+        osa65()
         rc, doc = goto_in("|a|w1:p1|w1:t1")
         scripts, got = osa65(), calls65(d)
-        check("goto-local-brings-the-window-forward", rc == 0 and doc["method"] == "local" and len(scripts) == 1
-              and "activate" in scripts[0] and "agent focus w1:p1" in got, (doc, scripts, got))
+        check("goto-local-jumps", rc == 0 and doc == {"ok": True, "method": "jump",
+                                                      "message": "the herdr window went to it on here"}
+              and len(scripts) == 2 and "activate" in scripts[0] and "perform action" in scripts[1], (doc, scripts))
+        check("goto-local-jump-stays-on-this-machine", "--machine m1 api snapshot" in got
+              and any(c.startswith("pane rename w1:p1 sbj") for c in got) and "pane rename w1:p1 --clear" in got
+              and got[-1] == "agent focus w1:p1" and not any(c.startswith("--machine m1 pane")
+                                                            or c.startswith("--machine m1 agent") for c in got), got)
+        # A local pane that is gone: nothing typed, nothing focused.
+        rc, doc = goto_in("|a|w1:p9|w1:t1")
+        check("goto-local-jump-gone", rc == 1 and doc["ok"] is False and doc["method"] == "jump" and not osa65()
+              and not any("focus" in c or "rename" in c for c in calls65(d)), doc)
+        # A local row whose window has other keys: the local focus, and the window still comes forward.
+        sb.window_keys_match = lambda keys, window, env_of=None: False
+        rc, doc = goto_in("|a|w1:p1|w1:t1")
+        scripts, got = osa65(), calls65(d)
+        check("goto-local-keys-differ-focuses-here", rc == 0 and doc["method"] == "local" and len(scripts) == 1
+              and "activate" in scripts[0] and "perform action" not in scripts[0] and "agent focus w1:p1" in got
+              and not any("rename" in c for c in got), (doc, scripts, got))
+        sb.window_keys_match = lambda keys, window, env_of=None: True
+        # A local row with no herdr window in Ghostty: the local focus, no osascript.
+        sb.ghostty_window = lambda ps_text=None, atime=None: None
+        rc, doc = goto_in("|t|w1:p2|w1:t1")
+        got = calls65(d)
+        check("goto-local-no-window-focuses-here", rc == 0 and doc["method"] == "local" and not osa65()
+              and "tab focus w1:t1" in got and "machine list --json" not in got, (doc, got))
+        sb.ghostty_window = lambda ps_text=None, atime=None: (60526, "/dev/ttys000", ["herdr"])
         # A machine that does not answer in time: the query cannot be known to be unique, so the
         # pane takes a temporary name although its title is unique among the machines that did.
         write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "box1", "enabled": True},

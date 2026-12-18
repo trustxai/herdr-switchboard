@@ -179,17 +179,19 @@ Does what Enter on that row does in the popup, from outside it. Run it on the ma
 window, usually the Mac in front of you, with an `id` from the same machine's `--watch --json` or
 `--rows --json`.
 
-- **A row of this machine**: `herdr agent focus` (`tab focus` for a terminal) on this machine.
-  `method` is `local`.
-- **A row of another machine**, on macOS, with a herdr window in Ghostty whose keys are those in
-  `[jump]`, and the jump on: the popup's [cross-machine jump](../README.md#jump-to-another-machine),
-  typed into that window from here. Before typing, it reads every machine once (for at most
-  3 seconds) to find a query only that pane matches in the navigator. If a machine has not answered
-  by then, the pane takes a temporary name instead, as in the popup. A pane that is no longer on
-  its machine is not typed for. `method` is `jump`.
+- **On macOS, with a herdr window in Ghostty whose keys are those in `[jump]`, and the jump on**,
+  for a row of any machine, this one included: the popup's
+  [cross-machine jump](../README.md#jump-to-another-machine), typed into that window from here.
+  The window then shows that pane even when it was showing another machine. Before typing, it
+  reads every machine once (for at most 3 seconds) to find a query only that pane matches in the
+  navigator. If a machine has not answered by then, the pane takes a temporary name instead, as in
+  the popup. A pane that is no longer on its machine is not typed for. `method` is `jump`.
 - **Otherwise** (not macOS, no herdr window in Ghostty, other keys, `[jump] enabled = false`), or
-  when that machine did not answer in those 3 seconds: `herdr agent focus` on that machine, as the
-  popup's Enter does with the jump off. `method` is `focus`.
+  when the row's machine did not answer in those 3 seconds, the focus goes through herdr's API, as
+  the popup's Enter does with the jump off:
+  - a row of this machine: `herdr agent focus` (`tab focus` for a terminal) on this machine,
+    `method` `local`;
+  - a row of another machine: the same on that machine, `method` `focus`.
 
 When the herdr window in Ghostty was found, it also brings that Ghostty window to the front. macOS
 may ask once for permission to let the program control Ghostty.

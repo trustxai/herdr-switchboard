@@ -4183,14 +4183,16 @@ def goto(row_id, out=None, platform=None):
     outside it, run on the machine of the herdr window (the Mac in front of you). One JSON line
     {ok, method, message}; 0 when ok, 1 when not. It never prints fzf actions.
 
-    - A row of this machine: `herdr agent focus` (`tab focus` for a terminal) here: "local".
-    - A row of another machine, on macOS with a herdr window in Ghostty whose keys are [jump]'s
-      (ghostty_window, window_keys_match) and the jump on: the popup's jump, typed here into
-      that window (jump), after one read of every machine for the Goto's query (read_once,
-      GOTO_READ_WAIT; a machine that did not answer by then makes the pane take a temporary
-      name instead): "jump". A pane that is no longer on its machine is not typed for.
-    - Otherwise, or when that machine did not answer in time: `herdr agent focus` on that
-      machine (herdr_on), as the popup's Enter does with the jump off: "focus".
+    - On macOS, with a herdr window in Ghostty whose keys are [jump]'s (ghostty_window,
+      window_keys_match) and the jump on, for a row of any machine, this one included: the
+      popup's jump, typed here into that window (jump), so the window goes to that row even when
+      it shows another machine. Before it, one read of every machine for the Goto's query
+      (read_once, GOTO_READ_WAIT); a machine that did not answer by then makes the pane take a
+      temporary name instead. A pane that is no longer on its machine is not typed for. "jump".
+    - Otherwise, or when the row's machine did not answer in time: the focus through herdr's API.
+      A row of this machine: `herdr agent focus` (`tab focus` for a terminal) here, "local".
+      Another machine's: the same on that machine (herdr_on), as the popup's Enter does with the
+      jump off, "focus".
     Either way, when that herdr window was found, its Ghostty window comes to the front. Once it
     went, the tab is recorded as picked, as Enter does (record_pick); nothing else is written.
     SWITCHBOARD_NO_JUMP (the tests set it) means no herdr window is looked for."""
@@ -4210,31 +4212,25 @@ def goto(row_id, out=None, platform=None):
             window = ghostty_window()
         except Exception:
             window = None
-    if not machine:
-        try:
-            herdr(focus_args, LOCAL_TIMEOUT)
-            ok = True
-        except Exception:
-            ok = False
-        if window is not None:
-            raise_window(window[1])
-        if ok:
-            record_pick(LOCAL, target["tab"])
-        return goto_result(out, ok, "local", tr("goto_local" if ok else "goto_failed", clean(local_label())))
-    machines = saved_machines()
-    info = next((m for m in machines if m["id"] == machine), None)
-    label = info["label"] if info else machine
-    if window is not None and JUMP_ENABLED and window_keys_match(JUMP_KEYS, window):
+    jumping = window is not None and JUMP_ENABLED and window_keys_match(JUMP_KEYS, window)
+    machines = saved_machines() if machine or jumping else []
+    info = next((m for m in machines if m["id"] == machine), None) if machine else None
+    label = (info["label"] if info else machine) if machine else clean(local_label())
+    if jumping:
         live = read_once(machines, wait=GOTO_READ_WAIT)
         with live.lock:
-            rows = live.remote.get(machine)
+            if machine:
+                rows = live.remote.get(machine)
+            else:
+                rows = list(live.local) if live.local_at is not None else None
             sure = live.local_at is not None and all(live.remote.get(m["id"]) is not None for m in machines)
         if rows is not None:
             if not any(e["pane"] == target["pane"] for e in rows):
                 return goto_result(out, False, "jump", tr("goto_gone", label))
             entries = live.entries()
-            # The machine's id, not its label: this is the machine the ids come from.
-            args = jump_argv(target, machine, entries, sure=sure)
+            # jump() sends its herdr commands to this machine for local_label(), else to
+            # --machine with what it is given: the id, since this is the machine the ids come from.
+            args = jump_argv(target, machine or local_label(), entries, sure=sure)
             raise_window(window[1])
             rc = jump(args[1], args[2], args[3], args[4], args[5], args[6] == "1", args[7], keys=args[8],
                       tty=window[1])
@@ -4243,7 +4239,10 @@ def goto(row_id, out=None, platform=None):
             record_pick(machine, target["tab"], entries)
             return goto_result(out, True, "jump", tr("goto_jumped", label))
     try:
-        herdr_on(machine, focus_args, REMOTE_TIMEOUT, info=info, need_output=False)
+        if machine:
+            herdr_on(machine, focus_args, REMOTE_TIMEOUT, info=info, need_output=False)
+        else:
+            herdr(focus_args, LOCAL_TIMEOUT)
         ok = True
     except Exception:
         ok = False
@@ -4251,6 +4250,8 @@ def goto(row_id, out=None, platform=None):
         raise_window(window[1])
     if ok:
         record_pick(machine, target["tab"], info=info)
+    if not machine:
+        return goto_result(out, ok, "local", tr("goto_local" if ok else "goto_failed", label))
     return goto_result(out, ok, "focus", tr("goto_ready" if ok else "goto_failed", label))
 
 

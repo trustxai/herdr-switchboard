@@ -17,10 +17,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when its reader goes away. A line `{"ack": "<row id>"}` on its standard input counts that row as
   seen in the stream. Neither writes the popup's state, and the stream takes no tab as in front
   of you.
-- `switchboard --goto <row id>` goes to a row as Enter does, for such a program: it focuses a row
-  of this machine, and on macOS takes the herdr window in Ghostty to another machine's row through
-  the jump (otherwise it focuses that row on its machine), bringing that Ghostty window to the
-  front. It prints one JSON line with what it did.
+- `switchboard --goto <row id>` goes to a row as Enter does, for such a program. On macOS it takes
+  the herdr window in Ghostty to that row through the jump, whatever its machine, so the window
+  shows it even while it shows another machine, and brings that Ghostty window to the front.
+  Without such a window it focuses the row through herdr on its machine. It prints one JSON line
+  with what it did.
 - Outside herdr, these three commands read the popup's config and state from herdr's directories
   for the plugin, so their labels, keys and `done` are the popup's.
 
