@@ -210,7 +210,9 @@ same moment: it appends one line to `picks` in the state directory, with the mac
 the change count of each agent in that tab as it read them. The popup takes that file in (it
 renames it away, reads it and removes it) and keeps the picks in its record; `--watch --json`
 applies new lines and leaves the file alone. A pick counts only the work it saw, never a later
-one, and lines older than a day are ignored. That line is all it writes, and it comes after the
+one, and lines older than a day are ignored. A pick for work the popup has not read yet waits in its
+record until it reads it, but never longer than a day and never after that pane closed, so it
+cannot count the work of a later pane that gets the same id. That line is all it writes, and it comes after the
 result line. For a machine that did not answer the jump's read in time, nothing is recorded.
 
 It prints one line and exits 0 when it worked, 1 when it did not:

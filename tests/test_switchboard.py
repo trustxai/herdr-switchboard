@@ -6229,7 +6229,8 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
         rec = json.load(open(os.path.join(d, "recency.json")))
         state["snap"] = snap17(T1, ag17("A", "idle", 3, T1, 3))
         lvp.refresh_remote(0, {"id": "m1", "label": "box1"})
-        check("popup-pick-for-a-newer-seq", rec.get("picked") == {"m1": {"A": 3}} and st(lvp.entries()) == {"A": "idle"}
+        saved_picks = {m: {p_: v[0] for p_, v in ps.items()} for m, ps in (rec.get("picked") or {}).items()}
+        check("popup-pick-for-a-newer-seq", saved_picks == {"m1": {"A": 3}} and st(lvp.entries()) == {"A": "idle"}
               and lvp.recency.picked == {}, (rec.get("picked"), st(lvp.entries()), lvp.recency.picked))
         # A pick for older work (seq 3) does not count a newer piece of work (4) as seen.
         sb.append_pick(sb.pick_line("m1", T1, mach64("idle", 3, 3)))
@@ -6289,6 +6290,49 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
               and tree_of(d) == before_ro, (n_first, len(calls_ro)))
     finally:
         sb.STATE_DIR = saved64p
+
+# A pick waiting for a seq goes when its pane goes, and past PICKS_KEEP: a later pane with the same
+# id (after a server restart, say) must not have its work counted as seen. Nor does a reader that
+# never writes take such a pick back from the popup's file.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    saved64n = sb.STATE_DIR
+    sb.STATE_DIR = d
+    try:
+        def m1n(*ags):
+            return sb.entries_from(snap17(T1, *ags), "m1", "box1", 1)
+
+        rn = sb.Recency(now=100.0)
+        rn.observe("m1", m1n(ag17("w1:p1", "working", 10, T1), ag17("w1:p9", "idle", 1, T1)), focus=T1)
+        rn.apply_pick("m1", T1, {"w1:p1": 12})
+        rn.observe("m1", m1n(ag17("w1:p9", "idle", 1, T1)), focus=T1)  # w1:p1 closed before seq 12 was read
+        on_disk = json.load(open(os.path.join(d, "recency.json"))).get("picked") or {}
+        rn.observe("m1", m1n(ag17("w1:p1", "working", 4, T1), ag17("w1:p9", "idle", 1, T1)), focus=T1)
+        e_new = m1n(ag17("w1:p1", "idle", 5, T1, 5), ag17("w1:p9", "idle", 1, T1))
+        rn.observe("m1", e_new, focus=T1)
+        check("pick-goes-with-its-pane", rn.picked == {} and "w1:p1" not in on_disk.get("m1", {})
+              and st(e_new)["w1:p1"] == "done", (rn.picked, on_disk, st(e_new)))
+        # A pick older than PICKS_KEEP is not used, and is dropped, even for a pane that is there.
+        ra = sb.Recency(persist=False, now=100.0)
+        ra.observe("m1", m1n(ag17("A", "working", 1, T1)), now=1000.0, focus=T1)
+        ra.apply_pick("m1", T1, {"A": 3}, at=1000.0, now=1000.0)
+        later = 1000.0 + sb.PICKS_KEEP + 5
+        ra.observe("m1", m1n(ag17("A", "working", 2, T1)), now=later - 1, focus=T1)
+        e_old = m1n(ag17("A", "idle", 3, T1, 3))
+        ra.observe("m1", e_old, now=later, focus=T1)
+        check("pick-expires", st(e_old) == {"A": "done"} and ra.picked == {}, (st(e_old), ra.picked))
+        loaded_n = sb.picked_from({"m1": {"A": [3, _time.time() - sb.PICKS_KEEP - 5], "B": [4, _time.time()], "C": 5}})
+        check("old-picks-not-loaded", set(loaded_n.get("m1", {})) == {"B"}, loaded_n)
+        # The popup's file holds a pick for a pane the reader saw close: not taken back.
+        writer_n = sb.Recency(now=100.0)
+        writer_n.observe("m1", m1n(ag17("w1:p1", "working", 10, T1)), focus=T1)
+        writer_n.apply_pick("m1", T1, {"w1:p1": 12})
+        reader_n = sb.Recency(now=200.0, readonly=True)
+        reader_n.picked = {}
+        reader_n.observe("m1", m1n(ag17("w1:p9", "idle", 1, T1)), focus=T1)
+        reader_n.adopt_saved()
+        check("adopt-skips-picks-of-gone-panes", "w1:p1" not in reader_n.picked.get("m1", {}), reader_n.picked)
+    finally:
+        sb.STATE_DIR = saved64n
 
 # 65. --goto: Enter's work for a program outside the popup, one JSON line, never fzf actions.
 block("65. --goto")

@@ -1405,16 +1405,31 @@ def focus_settle():
     return max(FOCUS_SETTLE, REMOTE_EVERY + 2 * herdr_on_bound(REMOTE_TIMEOUT) + 2.0)
 
 
-def picked_from(value):
-    """{machine: {pane: seq}} from untrusted input (recency.json's picked); the rest is dropped."""
+def picked_from(value, now=None):
+    """{machine: {pane: [seq, when picked]}} from untrusted input (recency.json's picked). Anything
+    else is dropped, and so is a pick older than PICKS_KEEP (pick_expired)."""
+    now = time.time() if now is None else now
     out = {}
     for machine, panes in (value.items() if isinstance(value, dict) else []):
         if not isinstance(panes, dict) or not (machine == LOCAL or safe_id(machine)):
             continue
-        good = {p: q for p, q in panes.items() if safe_id(p) and _int(q, None) is not None and q >= 0}
+        good = {}
+        for p, v in panes.items():
+            try:
+                seq, when = int(v[0]), float(v[1])
+            except (TypeError, ValueError, IndexError, KeyError):
+                continue
+            if safe_id(p) and seq >= 0 and math.isfinite(when) and not pick_expired(when, now):
+                good[p] = [seq, when]
         if good:
             out[machine] = good
     return out
+
+
+def pick_expired(when, now):
+    """A pick waits for its seq at most PICKS_KEEP seconds, as long as its line is worth reading:
+    a pick that outlived its pane must never count another pane's work as seen."""
+    return not (now - PICKS_KEEP <= when <= now + 60)
 
 
 class Recency:
@@ -1488,8 +1503,9 @@ class Recency:
         self.expect = {}     # machine -> (tab the popup moved its focus to, until when)
         self.windows = {}    # size of a window the popup was opened from -> when, last
         self.read = {}       # machine -> when a popup last read it (kept on disk)
-        # machine -> {pane: seq} picked with --goto (apply_pick) at a seq this record has not seen
-        # yet: once it sees that seq, the work counts as seen (kept on disk)
+        # machine -> {pane: [seq, when picked]} picked with --goto (apply_pick) at a seq this record
+        # has not seen yet: once it sees that seq, the work counts as seen (kept on disk). It goes
+        # when its pane goes and past PICKS_KEEP (observe).
         self.picked = {}
         self.read_saved = 0.0
         self.lock = threading.Lock()
@@ -1626,10 +1642,12 @@ class Recency:
                     # Otherwise it finished in the tab left open on that machine; the server
                     # counts it as seen by itself, so it stays done until you go there.
                 pick = picked.get(e["pane"])
-                if pick is not None:
-                    if pick >= seq:
+                if pick is not None and pick_expired(pick[1], t):
+                    del picked[e["pane"]]  # too old: it may be about a pane that closed
+                elif pick is not None:
+                    if pick[0] >= seq:
                         ack = seq  # picked with --goto once this was there (apply_pick)
-                    if pick <= seq:
+                    if pick[0] <= seq:
                         del picked[e["pane"]]  # used, or for older work
                 if moved:
                     changed.append(e)
@@ -1641,6 +1659,9 @@ class Recency:
             alive = set(e["pane"] for e in agents)
             for p in [p for p in known if p not in alive]:
                 del known[p]
+            # A pick for a pane that is gone goes with it: a later pane can take the same id.
+            for p in [p for p in picked if p not in alive]:
+                del picked[p]
             if focus and not stale:
                 self.focus[machine] = focus
             if machine in self.picked and not picked:
@@ -1694,8 +1715,8 @@ class Recency:
                     if k[0] == seq and k[3] < seq:
                         k[3] = seq
                         dirty = True
-                elif self.picked.get(machine, {}).get(pane, -1) < seq:
-                    self.picked.setdefault(machine, {})[pane] = seq
+                elif self.picked.get(machine, {}).get(pane, [-1])[0] < seq:
+                    self.picked.setdefault(machine, {})[pane] = [seq, at if at is not None else now]
                     dirty = True
             if at is not None and now < at + focus_settle() and machine in self.focus and self.focus[machine] != tab:
                 self.focus[machine] = tab
@@ -1747,10 +1768,15 @@ class Recency:
                 changed = windows != self.windows
                 self.windows = windows
                 for machine, panes in picked.items():
-                    mine = self.picked.setdefault(machine, {})
-                    for pane, seq in panes.items():
-                        if mine.get(pane, -1) < seq:
-                            mine[pane] = seq
+                    known = self.seen.get(machine)
+                    for pane, pick in panes.items():
+                        # Not for a pane this reader saw go: as observe drops it (picked_from
+                        # already dropped the old ones).
+                        if known is not None and machine in self.fresh and pane not in known:
+                            continue
+                        mine = self.picked.setdefault(machine, {})
+                        if mine.get(pane, [-1])[0] < pick[0]:
+                            mine[pane] = pick
                             changed = True
         with self.lock:
             for machine, panes in self.saved_acks.items():

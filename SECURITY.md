@@ -277,7 +277,9 @@ when it exists (see the last section).
   with `cache_max_age = 0`, which only stops it from being shown.
 - **`recency.json`**: per machine and agent pane, the last change counter seen, when it was seen,
   its rank among the changes seen together, up to which counter finished work counts as seen,
-  and the counter at which herdr last reported it done; per machine, the tab that was focused at
+  and the counter at which herdr last reported it done; the rows picked with `--goto` at a counter
+  not read yet, with the time of the pick (dropped when the pane closes or after a day); per
+  machine, the tab that was focused at
   the last read; the sizes of the last windows the popup was opened from; and when a popup last
   read each machine.
 - **`picks`**: one line per row picked with `--goto` (see the last section): when, the machine,
