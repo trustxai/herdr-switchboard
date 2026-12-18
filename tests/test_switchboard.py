@@ -181,8 +181,16 @@ What it has to get right, and how it fails otherwise:
    is not unique; otherwise a local row is focused through the local herdr and another machine's
    on its machine; one JSON line, exit 0 or 1, never fzf actions; a pane that left is not typed
    for.
-66. Outside herdr, the JSON modes read the popup's config and state directories; --rows keeps its
-   own. --watch and --goto without what they need print the usage and exit 2.
+66. Outside herdr, the JSON modes read the popup's config and state directories, both from herdr's
+   layout and for that process only (no child inherits them); --rows keeps its own. Anything with
+   --json, --watch or --goto that is not one of their exact forms prints the usage and exits 2.
+67. The stream's machine list: a read that comes back after its loop ended stores nothing, rows
+   take their machine's new place, a change of herdr's `selected` restarts no loop, and rows past
+   cache_max_age go (down). --rows --json reads the machine list and this machine at once.
+   --goto records a pick as a line of the picks file, never in recency.json: the popup takes the
+   file in (at once for a seq it knows, once it sees a newer one, never for later work) and the
+   stream applies it without touching the file. A jump that refuses to type is a focus; a local
+   row does not wait for a slow machine; a machine that does not answer has its read ended.
 
     python3 tests/test_switchboard.py
 """
@@ -6111,6 +6119,27 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
         rc64, _err = end62(w64)
     check("watch-writes-nothing", rc64 == 0 and tree_of(state64) == before64,
           (rc64, sorted(set(tree_of(state64)) ^ set(before64))))
+    # A --goto picked p1 at seq 2, newer than the record's seq 1 (it finished after the last
+    # popup saved): the stream counts it as seen, and leaves the picks file and the rest alone.
+    w64p = watch62(env)
+    lines64p = JsonLines(w64p)
+    try:
+        firstp = lines64p.until(lambda x: True, 10)
+        check("watch-pick-starts-done", (row_of(firstp, "|a|w1:p1|w1:t1") or {}).get("status") == "done",
+              firstp and firstp["rows"][:2])
+        sb_state = sb.STATE_DIR
+        sb.STATE_DIR = state64
+        try:
+            sb.append_pick(sb.pick_line("", "w1:t1", sb.entries_from(done64, "", "here", 0)))
+        finally:
+            sb.STATE_DIR = sb_state
+        with_pick64 = tree_of(state64)
+        picked64 = lines64p.until(lambda x: (row_of(x, "|a|w1:p1|w1:t1") or {}).get("status") == "idle", 5)
+        check("watch-applies-a-pick", picked64 is not None, lines64p.docs[-1]["rows"][:2])
+    finally:
+        rc64p, _err = end62(w64p)
+    check("watch-leaves-the-picks-file", rc64p == 0 and tree_of(state64) == with_pick64,
+          sorted(set(tree_of(state64)) ^ set(with_pick64)))
 
 # The same in process: here=False is what keeps it done; readonly writes nothing; what a popup
 # saves later is taken (the work it counted as seen, at the same seq, and its windows).
@@ -6170,13 +6199,104 @@ def _raises(fn, *args):
     return False
 
 
+# The popup takes the picks file (renamed away, read, removed) and keeps the picks in its record:
+# at once for a seq it knows, once it sees it for a newer one. recency.json keeps the newer ones.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    saved64p = sb.STATE_DIR
+    sb.STATE_DIR = d
+    try:
+        def mach64(status, seq, compl=None):
+            return sb.entries_from(snap17(T1, ag17("A", status, seq, T1, compl)), "m1", "box1", 1)
+
+        state = {"snap": snap17(T1, ag17("A", "working", 1, T1))}
+        lvp = sb.Live([{"id": "m1", "label": "box1"}], [], fetch=lambda m="", t=None, i=None: state["snap"],
+                      cache=False, recency=sb.Recency(now=100.0))
+        lvp.refresh_remote(0, {"id": "m1", "label": "box1"})
+        state["snap"] = snap17(T1, ag17("A", "idle", 2, T1, 2))
+        lvp.refresh_remote(0, {"id": "m1", "label": "box1"})
+        check("popup-pick-starts-done", st(lvp.entries()) == {"A": "done"}, st(lvp.entries()))
+        sb.append_pick(sb.pick_line("m1", T1, mach64("idle", 2, 2)))
+        took = lvp.take_picks()
+        lvp.reapply()
+        rec = json.load(open(os.path.join(d, "recency.json")))
+        check("popup-takes-the-picks-file", took and not os.path.exists(os.path.join(d, "picks"))
+              and st(lvp.entries()) == {"A": "idle"} and rec["machines"]["m1"]["A"][3] == 2,
+              (took, os.listdir(d), st(lvp.entries())))
+        check("popup-no-picks-no-change", lvp.take_picks() is False)
+        # A pick at a seq the popup has not read yet (3): kept, on disk too, and used once it is read.
+        sb.append_pick(sb.pick_line("m1", T1, mach64("idle", 3, 3)))
+        lvp.take_picks()
+        rec = json.load(open(os.path.join(d, "recency.json")))
+        state["snap"] = snap17(T1, ag17("A", "idle", 3, T1, 3))
+        lvp.refresh_remote(0, {"id": "m1", "label": "box1"})
+        check("popup-pick-for-a-newer-seq", rec.get("picked") == {"m1": {"A": 3}} and st(lvp.entries()) == {"A": "idle"}
+              and lvp.recency.picked == {}, (rec.get("picked"), st(lvp.entries()), lvp.recency.picked))
+        # A pick for older work (seq 3) does not count a newer piece of work (4) as seen.
+        sb.append_pick(sb.pick_line("m1", T1, mach64("idle", 3, 3)))
+        state["snap"] = snap17(T1, ag17("A", "idle", 4, T1, 4))
+        lvp.refresh_remote(0, {"id": "m1", "label": "box1"})
+        lvp.take_picks()
+        lvp.reapply()
+        check("popup-pick-for-older-work", st(lvp.entries()) == {"A": "done"}, st(lvp.entries()))
+        # A line that is not a pick, too old, or with ids herdr would not make is skipped.
+        with open(os.path.join(d, "picks"), "w") as f:
+            f.write("not json\n" + json.dumps({"id": "x", "t": _time.time() - 2 * sb.PICKS_KEEP, "machine": "m1",
+                                                "tab": T1, "seqs": {"A": 4}}) + "\n"
+                    + json.dumps({"id": "y", "t": _time.time(), "machine": "-m", "tab": T1, "seqs": {"A": 4}}) + "\n"
+                    + json.dumps({"id": "z", "t": _time.time(), "machine": "m1", "tab": T1, "seqs": {"--A": 4}}) + "\n")
+        check("popup-skips-bad-picks", lvp.take_picks() is False and not os.path.exists(os.path.join(d, "picks")))
+        # The popup's watch loop takes them on each pass.
+        state["snap"] = snap17(T1, ag17("A", "idle", 4, T1, 4))
+        sb.append_pick(sb.pick_line("m1", T1, mach64("idle", 4, 4)))
+        sockp = short_sock("picks")
+        FakeFzf(sockp)
+        stopp = _threading.Event()
+        rowsp = os.path.join(private_tmp(d, "runp"), "rows")
+        sb.LOCAL_EVERY, sb.REMOTE_EVERY = 0.05, 30.0
+        lvp.refresh_local = lambda: None
+        wp = _threading.Thread(target=sb.watch, args=(lvp, sockp, rowsp, stopp), daemon=True)
+        wp.start()
+        endp = _time.time() + 5
+        while os.path.exists(os.path.join(d, "picks")) and _time.time() < endp:
+            _time.sleep(0.05)
+        _time.sleep(0.3)
+        stopp.set()
+        wp.join(5)
+        sb.LOCAL_EVERY, sb.REMOTE_EVERY = 0.05, 0.05
+        check("popup-watch-takes-picks", not os.path.exists(os.path.join(d, "picks")) and os.path.exists(rowsp)
+              and "● done" not in open(rowsp).read(), open(rowsp).read() if os.path.exists(rowsp) else None)
+        # --goto trims a big file to its recent lines before it appends.
+        with open(os.path.join(d, "picks"), "w") as f:
+            for n in range(sb.PICKS_LINES + 50):
+                f.write(json.dumps({"id": "i%d" % n, "t": _time.time(), "machine": "m1", "tab": T1,
+                                    "seqs": {"A": n}}) + "\n")
+            f.write("x" * (sb.PICKS_MAX + 1) + "\n")
+        sb.append_pick(sb.pick_line("m1", T1, mach64("idle", 9, 9)))
+        kept = sb.read_picks(os.path.join(d, "picks"))
+        check("picks-file-trimmed", len(kept) == sb.PICKS_LINES + 1 and kept[-1][3] == {"A": 9}
+              and os.path.getsize(os.path.join(d, "picks")) < sb.PICKS_MAX, (len(kept), kept[-1:]))
+        # A reader that never writes applies the lines once, and only the new ones when the file grows.
+        ro = sb.Live([{"id": "m1", "label": "box1"}], [], fetch=lambda m="", t=None, i=None: state["snap"],
+                     cache=False, recency=sb.Recency(now=300.0, readonly=True), readonly=True, here=False)
+        before_ro = tree_of(d)
+        calls_ro = []
+        orig_apply = ro.recency.apply_pick
+        ro.recency.apply_pick = lambda *a, **k: calls_ro.append(a[2]) or orig_apply(*a, **k)
+        ro.take_picks()
+        n_first = len(calls_ro)
+        ro.take_picks()
+        check("readonly-reads-picks-once", n_first == sb.PICKS_LINES + 1 and len(calls_ro) == n_first
+              and tree_of(d) == before_ro, (n_first, len(calls_ro)))
+    finally:
+        sb.STATE_DIR = saved64p
+
 # 65. --goto: Enter's work for a program outside the popup, one JSON line, never fzf actions.
 block("65. --goto")
 FAKE65 = ('#!/bin/sh\nD="%(d)s"\necho "$*" >> "$D/calls.log"\ncase "$*" in\n'
           '  "machine list --json") cat "$D/machines.json" ;;\n'
           '  "api snapshot") cat "$D/local.json" ;;\n'
           '  "--machine m1 api snapshot") cat "$D/m1.json" ;;\n'
-          '  "--machine m2 api snapshot") exec sleep 300 ;;\n'
+          '  "--machine m2 api snapshot") echo $$ > "$D/m2.pid"; exec sleep 300 ;;\n'
           '  *focus*) [ -f "$D/focus-fails" ] && exit 1; exit 0 ;;\n'
           '  *rename*) exit 0 ;;\n'
           '  *) exit 2 ;;\nesac\n')
@@ -6214,6 +6334,14 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     got = calls65(d)
     check("goto-local-agent", rc == 0 and doc == {"ok": True, "method": "local", "message": "focused it on here"}
           and "agent focus w1:p1" in got and not any("--machine" in c for c in got), (rc, out, got))
+    # The pick is one line in the picks file, with the seq each agent of the tab is at now; the
+    # popup's recency.json is not written.
+    picks65 = sb.read_picks(os.path.join(d, "state", "picks"))
+    check("goto-records-a-pick-line", len(picks65) == 1 and picks65[0][1:4] == ("", "w1:t1", {"w1:p1": 1})
+          and not os.path.exists(os.path.join(d, "state", "recency.json")),
+          (picks65, sorted(os.listdir(os.path.join(d, "state"))) if os.path.isdir(os.path.join(d, "state")) else None))
+    if os.path.exists(os.path.join(d, "state", "picks")):
+        os.remove(os.path.join(d, "state", "picks"))
     rc, doc, out = goto65(d, "|t|w1:p2|w1:t4")
     check("goto-local-terminal", rc == 0 and doc and doc["method"] == "local" and "tab focus w1:t4" in calls65(d),
           (rc, out))
@@ -6354,6 +6482,21 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
         got = calls65(d)
         check("goto-local-no-window-focuses-here", rc == 0 and doc["method"] == "local" and not osa65()
               and "tab focus w1:t1" in got and "machine list --json" not in got, (doc, got))
+        # The jump refuses to type (here a tty it does not accept): it sent the focus, so --goto
+        # says how that went, as without the window, and records the pick.
+        sb.ghostty_window = lambda ps_text=None, atime=None: (60526, "/dev/bad tty", ["herdr"])
+        picks_path65 = os.path.join(d, "state", "picks")
+        if os.path.exists(picks_path65):
+            os.remove(picks_path65)
+        rc, doc = goto_in("m1|a|w1:p1|w1:t1")
+        got = calls65(d)
+        osa65()
+        check("goto-refused-jump-is-a-focus", rc == 0 and doc == {"ok": True, "method": "focus",
+                                                                   "message": "ready on box1: switch to that machine to see it"}
+              and "--machine m1 agent focus w1:p1" in got
+              and [x[1:4] for x in sb.read_picks(picks_path65)] == [("m1", "w1:t1", {"w1:p1": 1, "w1:p2": 1})]
+              and not any(c == "--machine m1 api snapshot" for c in got[got.index("--machine m1 agent focus w1:p1"):]),
+              (doc, got))
         sb.ghostty_window = lambda ps_text=None, atime=None: (60526, "/dev/ttys000", ["herdr"])
         # A machine that does not answer in time: the query cannot be known to be unique, so the
         # pane takes a temporary name although its title is unique among the machines that did.
@@ -6368,6 +6511,35 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
             osa65()
             check("goto-jump-renames-when-a-machine-did-not-answer", rc == 0 and doc["method"] == "jump"
                   and any(c.startswith("--machine m1 pane rename w1:p1 sbj") for c in got), got)
+            # A local row does not wait for a slow machine: GOTO_OTHERS_WAIT, then a temporary name.
+            sb.GOTO_READ_WAIT, sb.REMOTE_TIMEOUT = 3.0, 20.0
+            jumped65, real_jump65 = [], sb.jump
+            sb.jump = lambda *a, **k: jumped65.append(_time.time()) or real_jump65(*a, **k)
+            try:
+                t65 = _time.time()
+                rc, doc = goto_in("|a|w1:p1|w1:t1")
+            finally:
+                sb.jump = real_jump65
+            waited65 = jumped65[0] - t65 if jumped65 else None
+            got = calls65(d)
+            osa65()
+            check("goto-local-does-not-wait-for-a-slow-machine", rc == 0 and doc["method"] == "jump"
+                  and waited65 is not None and waited65 < 2.0
+                  and any(c.startswith("pane rename w1:p1 sbj") for c in got), (waited65, got))
+            # The row's machine does not answer in time: its read ends before the focus goes out
+            # (no ssh left running beside it), and nothing is recorded for it.
+            sb.GOTO_READ_WAIT = 0.5
+            m2pid = os.path.join(d, "m2.pid")
+            if os.path.exists(m2pid):
+                os.remove(m2pid)
+            if os.path.exists(picks_path65):
+                os.remove(picks_path65)
+            rc, doc = goto_in("m2|a|w1:p1|w1:t1")
+            got = calls65(d)
+            osa65()
+            check("goto-slow-machine-focus-and-its-read-ended", rc == 0 and doc["method"] == "focus"
+                  and "--machine m2 agent focus w1:p1" in got and os.path.exists(m2pid) and gone_pid(m2pid, 1.0)
+                  and not os.path.exists(picks_path65), (doc, got))
             # --rows --json: a read still running when the wait is over is down, not pending.
             sb.herdr_on_bound = lambda timeout: 0.5
             out65b = Out65()
@@ -6395,6 +6567,89 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
         else:
             os.environ["SWITCHBOARD_LABEL"] = saved65[7]
 
+# 67. The stream keeps its machine list right: a read that comes back after its loop ended stores
+# nothing, rows that stay take their machine's new place, a relist restarts no loop for a change
+# that does not matter (the window's selected machine), and rows past cache_max_age go.
+block("67. the stream's machines, and old rows")
+lv67 = sb.Live([{"id": "m1", "label": "box1"}], [], fetch=lambda m="", t=None, i=None: snap([pane("w1:p1")], [agent(
+    "w1:p1", "idle", 1)]), cache=False)
+flips67 = iter([True, False])
+lv67.refresh_remote(0, {"id": "m1", "label": "box1"}, current=lambda: next(flips67))
+check("late-read-stores-nothing", "m1" not in lv67.remote, lv67.remote)
+lv67.refresh_remote(0, {"id": "m1", "label": "box1"})
+lv67.set_machines([{"id": "m0", "label": "zero"}, {"id": "m1", "label": "renamed"}])
+check("relisted-rows-take-their-place", [(e["machine_index"], e["machine_label"]) for e in lv67.remote["m1"]]
+      == [(2, "renamed")] and lv67.document()["rows"][0]["machine"] == "renamed", lv67.remote["m1"])
+lv67.stale["m1"], lv67.rows_at["m1"] = "5 s", _time.time() - 10
+check("old-rows-go", lv67.expire(5.0) is True and lv67.remote["m1"] is None and states(lv67.document())["m1"] == "down"
+      and not lv67.document()["rows"], states(lv67.document()))
+lv67.refresh_remote(0, {"id": "m1", "label": "renamed"})
+lv67.failing.add("m1")
+lv67.rows_at["m1"] = _time.time() - 1
+check("recent-rows-stay", lv67.expire(5.0) is False and states(lv67.document())["m1"] == "stale")
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    # selected changes on every read of the list; m1's loop reads it only every 5 s.
+    write_json(os.path.join(d, "ma.json"), [{"id": "m1", "label": "one", "enabled": True, "selected": True}])
+    write_json(os.path.join(d, "mb.json"), [{"id": "m1", "label": "one", "enabled": True, "selected": False}])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    write_json(os.path.join(d, "m1.json"), {"result": {"snapshot": snap([pane("w1:p1")], [agent("w1:p1", "idle", 1)])}})
+    fh67 = executable(os.path.join(d, "herdr67"), (
+        '#!/bin/sh\nD="%(d)s"\ncase "$*" in\n'
+        '  "machine list --json") n=$(cat "$D/n" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "$D/n";'
+        ' if [ $((n %% 2)) = 0 ]; then cat "$D/ma.json"; else cat "$D/mb.json"; fi ;;\n'
+        '  "api snapshot") cat "$D/local.json" ;;\n'
+        '  "--machine m1 api snapshot") echo x >> "$D/m1.reads"; cat "$D/m1.json" ;;\n'
+        '  *) exit 2 ;;\nesac\n') % {"d": d})
+    w67 = watch62(dict(env62(d), HERDR_BIN_PATH=str(fh67), SWITCHBOARD_REMOTE_EVERY="5",
+                       SWITCHBOARD_MACHINES_EVERY="0.2"))
+    lines67 = JsonLines(w67)
+    lines67.until(lambda x: states(x).get("m1") == "ok", 10)
+    lines67.pump(2.5)
+    end62(w67)
+    reads67 = open(os.path.join(d, "m1.reads")).read().count("x") if os.path.exists(os.path.join(d, "m1.reads")) else 0
+    lists67 = int(open(os.path.join(d, "n")).read()) if os.path.exists(os.path.join(d, "n")) else 0
+    check("relist-restarts-no-loop-for-selected", lists67 >= 5 and 1 <= reads67 <= 2, (lists67, reads67))
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    # A machine that never answers, shown from the popup's cache until cache_max_age (2.5 s here).
+    cfg67, st67 = os.path.join(d, "cfg"), os.path.join(d, "st")
+    os.makedirs(cfg67)
+    os.makedirs(os.path.join(st67, "snapshots"))
+    with open(os.path.join(cfg67, "config.toml"), "w") as f:
+        f.write("[refresh]\ncache_max_age = 2.5\n")
+    write_json(os.path.join(st67, "snapshots", "m2.json"), {"t": _time.time() - 1, "snapshot": snap(
+        [pane("w1:p8")], [agent("w1:p8", "idle", 4)])})
+    write_json(os.path.join(d, "machines.json"), [{"id": "m2", "label": "hung", "enabled": True}])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    w67b = watch62(env62(d, HERDR_PLUGIN_CONFIG_DIR=cfg67, HERDR_PLUGIN_STATE_DIR=st67))
+    lines67b = JsonLines(w67b)
+    try:
+        first67 = lines67b.until(lambda x: True, 10)
+        gone67 = lines67b.until(lambda x: states(x).get("m2") == "down", 8)
+    finally:
+        end62(w67b)
+    check("watch-cached-rows-expire", states(first67).get("m2") == "stale" and row_of(first67, "m2|a|w1:p8|w1:t1")
+          and gone67 is not None and not any(x["machine_id"] == "m2" for x in gone67["rows"]),
+          (states(first67), gone67 and states(gone67)))
+# --rows --json reads the machine list and this machine at the same time.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    write_json(os.path.join(d, "machines.json"), [])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    fh67c = executable(os.path.join(d, "herdr"), ('#!/bin/sh\nD="%(d)s"\ncase "$*" in\n'
+                                                   '  "machine list --json") sleep 1.2; cat "$D/machines.json" ;;\n'
+                                                   '  "api snapshot") sleep 1.2; cat "$D/local.json" ;;\n'
+                                                   '  *) exit 2 ;;\nesac\n') % {"d": d})
+    saved67 = sb.HERDR
+    sb.HERDR = str(fh67c)
+    try:
+        out67 = _io.BytesIO()
+        t67 = _time.time()
+        rc67 = sb.rows_json(out=out67)
+        took67 = _time.time() - t67
+    finally:
+        sb.HERDR = saved67
+    check("rows-json-lists-and-reads-at-once", rc67 == 0 and took67 < 2.1
+          and json.loads(out67.getvalue().decode("utf-8"))["machines"][0]["state"] == "ok", took67)
+
 # 66. Outside herdr, the JSON modes and --goto read the popup's config and state; the other
 # modes are as before. --watch and --goto without what they need say how to use them.
 block("66. the popup's directories, and usage")
@@ -6406,7 +6661,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     os.makedirs(st66)
     with open(os.path.join(cfg66, "config.toml"), "w") as f:
         f.write('local_label = "workstation"\n')
-    executable(os.path.join(d, "herdr"), FAKE62 % {"d": d})
+    executable(os.path.join(d, "herdr-fake"), FAKE62 % {"d": d})
+    # What every herdr call gets in its environment: none of the plugin's directories.
+    executable(os.path.join(d, "herdr"), '#!/bin/sh\nenv | grep "^HERDR_PLUGIN_" >> "%s/env.log"\n'
+                                         'exec "%s/herdr-fake" "$@"\n' % (d, d))
     write_json(os.path.join(d, "machines.json"), [])
     write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
     env66 = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "XDG_CONFIG", "XDG_STATE"))
@@ -6420,6 +6678,23 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
         lab66 = None
     check("json-modes-read-the-popups-config", lab66 == "workstation", (lab66, r.stdout[:200]))
     check("json-modes-write-nothing-there", os.listdir(st66) == [], os.listdir(st66))
+    env_log66 = os.path.join(d, "env.log")
+    check("plugin-dirs-not-in-childrens-environment", os.path.exists(env_log66) is False
+          or open(env_log66).read() == "", open(env_log66).read() if os.path.exists(env_log66) else None)
+    # Only herdr's state directory exists, and the XDG fallback has a config: both directories
+    # still come from herdr's layout, never the config from one place and the record from another.
+    home66b = os.path.join(d, "home2")
+    os.makedirs(os.path.join(home66b, ".local", "state", "herdr", "plugins", "trustxai.switchboard"))
+    os.makedirs(os.path.join(home66b, ".config", "herdr-switchboard"))
+    with open(os.path.join(home66b, ".config", "herdr-switchboard", "config.toml"), "w") as f:
+        f.write('local_label = "fallback"\n')
+    env66b = dict(env66, HOME=home66b)
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       universal_newlines=True, env=env66b, timeout=30)
+    rt = subprocess.run([sys.executable, str(TOOL), "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        universal_newlines=True, env=env66b, timeout=30)
+    check("plugin-dirs-from-one-base", '"label":"fallback"' not in r.stdout and r.stdout.startswith('{"schema"')
+          and "fallback" in rt.stdout, (r.stdout[:150], rt.stdout[:150]))
     r = subprocess.run([sys.executable, str(TOOL), "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        universal_newlines=True, env=env66, timeout=30)
     check("rows-text-keeps-its-own-directories", r.returncode == 0 and "workstation" not in r.stdout
@@ -6427,7 +6702,9 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     r = subprocess.run([sys.executable, str(TOOL), "--json", "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        universal_newlines=True, timeout=30, env=env66)
     check("json-flag-in-either-place", r.stdout.startswith('{"schema":"switchboard-rows/1"'), r.stdout[:100])
-for args66 in (["--watch"], ["--goto"], ["--json"], ["--goto", "a", "b"], ["--watch", "--rows"]):
+for args66 in (["--watch"], ["--goto"], ["--json"], ["--goto", "a", "b"], ["--watch", "--rows"],
+               ["--rows", "--json", "extra"], ["--rows", "extra", "--json"], ["--json", "--rows", "x"],
+               ["--goto", "--json"], ["--rows", "--goto"]):
     r = subprocess.run([sys.executable, str(TOOL)] + args66, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
     check("usage-for %s" % " ".join(args66), r.returncode == 2 and r.stdout == "" and "--watch --json" in r.stderr,
