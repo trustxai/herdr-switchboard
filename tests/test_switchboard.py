@@ -163,6 +163,25 @@ What it has to get right, and how it fails otherwise:
    removal at exit cuts nothing short, and that removal never takes another directory made under
    the same name. The wait for Enter misses no signal, also one that lands just before it reads,
    and acts on it within one step of its select (WAIT_POLL), not only before a long timeout.
+62. --rows --json is one switchboard-rows/1 document: this machine first, then the saved machines
+   in herdr's order with their state, and every row's fields in the order and with the ids of
+   --rows; with this machine's herdr not answering, error and no rows, exit 1. --watch --json
+   prints its first line once this machine is read (others pending), a line only on a change,
+   and keeps going through a failed local read (error, last rows); it reads the machine list
+   again.
+63. --watch --json repeats an unchanged document as a heartbeat, and exits 0 on stdin's EOF (a
+   pipe only, never /dev/null), on a reader that goes away, on SIGINT and SIGTERM, also during a
+   hung read, which goes with it.
+64. The JSON modes write nothing into the state directory and take no tab as in front of you: a
+   piece of work finished in the focused tab stays done there, while --rows counts it as seen.
+   The watcher loads the cache and recency.json, takes what a popup saves later (at the same
+   seq), and an {"ack": ...} line on its stdin counts a row as seen in that stream only.
+65. --goto: a local row focuses through the local herdr; another machine's row jumps through the
+   herdr window in Ghostty (after bringing it forward) when its keys are [jump]'s, renaming the
+   pane only when its query is not unique, and otherwise focuses it on its machine; one JSON
+   line, exit 0 or 1, never fzf actions; a pane that left is not typed for.
+66. Outside herdr, the JSON modes read the popup's config and state directories; --rows keeps its
+   own. --watch and --goto without what they need print the usage and exit 2.
 
     python3 tests/test_switchboard.py
 """
@@ -5714,6 +5733,680 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     check("demo-signal-during-the-removal-at-exit-cuts-nothing-short",
           r61d.returncode == 0 and os.listdir(tmpdir) == [] and "Traceback" not in err61d
           and "Exception ignored" not in err61d, (r61d.returncode, os.listdir(tmpdir), err61d[-300:]))
+
+# 62. --rows --json and --watch --json: the rows for another program, as JSON (docs/json.md).
+block("62. --rows --json and --watch --json")
+
+
+def write_json(path, obj):
+    """Write a fixture whole: a fake herdr that reads it meanwhile never sees half of it."""
+    with open(str(path) + ".tmp", "w") as f:
+        json.dump(obj, f)
+    os.replace(str(path) + ".tmp", str(path))
+
+
+class JsonLines:
+    """The JSON lines a child prints, read without ever blocking."""
+
+    def __init__(self, proc):
+        self.fd, self.buf, self.docs, self.bad, self.eof = proc.stdout.fileno(), b"", [], [], False
+
+    def pump(self, seconds):
+        end = _time.time() + seconds
+        while not self.eof and _time.time() < end:
+            r, _, _ = _sel.select([self.fd], [], [], 0.05)
+            if not r:
+                continue
+            chunk = os.read(self.fd, 65536)
+            if not chunk:
+                self.eof = True
+                break
+            self.buf += chunk
+            while b"\n" in self.buf:
+                line, self.buf = self.buf.split(b"\n", 1)
+                try:
+                    self.docs.append(json.loads(line.decode("utf-8")))
+                except ValueError:
+                    self.bad.append(line)
+
+    def until(self, pred, timeout, since=None):
+        """The first document from `since` on (default: from now) for which pred holds, or None."""
+        since = len(self.docs) if since is None else since
+        end = _time.time() + timeout
+        while True:
+            for d in self.docs[since:]:
+                if pred(d):
+                    return d
+            if _time.time() >= end or self.eof:
+                return None
+            self.pump(0.1)
+
+
+def states(d):
+    return {m["id"]: m["state"] for m in d["machines"]} if d else {}
+
+
+def row_of(d, row_id):
+    return next((r for r in d["rows"] if r["id"] == row_id), None) if d else None
+
+
+def without_ts(d):
+    return dict(d, ts=None)
+
+
+def gone_pid(path, wait=5.0):
+    """True when the process whose pid is in that file is gone (or never wrote it)."""
+    try:
+        pid = int(open(path).read())
+    except (OSError, ValueError):
+        return True
+    end = _time.time() + wait
+    while _time.time() < end:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        _time.sleep(0.05)
+    try:
+        os.kill(pid, _signal.SIGKILL)
+    except OSError:
+        pass
+    return False
+
+
+def tree_of(path):
+    """Every file under path, with its size, mtime and bytes: a directory nobody wrote to."""
+    out = {}
+    for base, _dirs, files in os.walk(path):
+        for name in files:
+            p = os.path.join(base, name)
+            st_ = os.stat(p)
+            out[os.path.relpath(p, path)] = (st_.st_size, st_.st_mtime_ns, open(p, "rb").read())
+    return out
+
+
+FAKE62 = ('#!/bin/sh\nD="%(d)s"\ncase "$*" in\n'
+          '  "machine list --json") cat "$D/machines.json" ;;\n'
+          '  "api snapshot")\n'
+          '    if [ -f "$D/local-hang" ]; then echo $$ > "$D/local.pid"; exec sleep 300; fi\n'
+          '    if [ -f "$D/local-fail" ]; then exit 3; fi\n'
+          '    cat "$D/local.json" ;;\n'
+          '  "--machine m1 api snapshot") sleep 1; cat "$D/m1.json" ;;\n'
+          '  "--machine m2 api snapshot") echo $$ > "$D/m2.pid"; exec sleep 300 ;;\n'
+          '  "--machine m3 api snapshot") cat "$D/m3.json" ;;\n'
+          '  *) echo "$*" >> "$D/other.log"; exit 2 ;;\nesac\n')
+
+
+def env62(d, **extra):
+    env = dict(os.environ, HERDR_BIN_PATH=str(executable(os.path.join(d, "herdr"), FAKE62 % {"d": d})),
+               SWITCHBOARD_LABEL="here", SWITCHBOARD_LOCAL_EVERY="0.2", SWITCHBOARD_REMOTE_EVERY="0.3",
+               SWITCHBOARD_REMOTE_TIMEOUT="2", SWITCHBOARD_LOCAL_TIMEOUT="5", SWITCHBOARD_HEARTBEAT="60",
+               SWITCHBOARD_MACHINES_EVERY="0.5", HERDR_PLUGIN_STATE_DIR=os.path.join(d, "state"))
+    env.update(extra)
+    return env
+
+
+def watch62(env, stdin=subprocess.DEVNULL):
+    return subprocess.Popen([sys.executable, str(TOOL), "--watch", "--json"], stdin=stdin, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, env=env, start_new_session=True)
+
+
+def end62(proc, sig=_signal.SIGTERM, wait=8.0):
+    """Send sig and reap: (exit code or None when it had to be killed, stderr)."""
+    try:
+        os.kill(proc.pid, sig)
+    except OSError:
+        pass
+    if proc.stdin is not None and proc.stdin.closed:
+        proc.stdin = None  # communicate() would flush it (Python 3.13 does even when closed)
+    try:
+        _out, err = proc.communicate(timeout=wait)
+        return proc.returncode, err.decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, _signal.SIGKILL)
+        _out, err = proc.communicate(timeout=10)
+        return None, err.decode("utf-8", "replace")
+
+
+LOCAL62 = snap([pane("w1:p1"), pane("w1:p2")], [agent("w1:p1", "working", 1)])
+LOCAL62["focused_tab_id"] = "w1:t1"
+ROW_FIELDS = {"id", "kind", "status", "machine_id", "machine", "workspace", "tab", "tab_named", "pane", "agent",
+              "title", "cwd"}
+
+# --rows --json: one document, in the order and with the ids of --rows.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "alive", "enabled": True},
+                                                 {"id": "m2", "label": "hung", "enabled": True},
+                                                 {"id": "m9", "label": "off", "enabled": False}])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    write_json(os.path.join(d, "m1.json"), {"result": {"snapshot": snap(
+        [pane("w1:p1"), pane("w1:p3", tab="w1:t2", title="me@box1:~")],
+        [dict(agent("w1:p1", "blocked", 2, title="fix-login"), agent="codex", cwd="/home/someone/src")],
+        tabs=[{"tab_id": "w1:t1", "label": "Login", "number": 1, "custom_label": True},
+              {"tab_id": "w1:t2", "label": "2", "number": 2}])}})
+    env = env62(d)
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, env=env, timeout=30)
+    out62 = r.stdout.decode("utf-8")
+    try:
+        doc62 = json.loads(out62)
+    except ValueError:
+        doc62 = None
+    check("rows-json-one-document-exit-0", r.returncode == 0 and doc62 is not None and out62.count("\n") == 1
+          and out62.endswith("\n"), (r.returncode, out62[:300], r.stderr[-300:]))
+    doc62 = doc62 or {"machines": [], "rows": []}
+    check("rows-json-header", doc62.get("schema") == "switchboard-rows/1" and doc62.get("version") == sb.VERSION
+          and doc62.get("error") is None and isinstance(doc62.get("ts"), float)
+          and set(doc62) == {"schema", "ts", "version", "error", "machines", "rows"}, sorted(doc62))
+    check("rows-json-machines", doc62["machines"] == [
+        {"id": "", "label": "here", "state": "ok", "age": None},
+        {"id": "m1", "label": "alive", "state": "ok", "age": None},
+        {"id": "m2", "label": "hung", "state": "down", "age": None}], doc62["machines"])
+    check("rows-json-every-row-field", doc62["rows"] and all(set(x) == ROW_FIELDS for x in doc62["rows"]),
+          [sorted(x) for x in doc62["rows"]][:2])
+    check("rows-json-sorted", [x["id"] for x in doc62["rows"]] == ["m1|a|w1:p1|w1:t1", "|a|w1:p1|w1:t1",
+                                                                  "|t|w1:p2|w1:t1", "m1|t|w1:p3|w1:t2"],
+          [x["id"] for x in doc62["rows"]])
+    check("rows-json-row-values", row_of(doc62, "m1|a|w1:p1|w1:t1") == {
+        "id": "m1|a|w1:p1|w1:t1", "kind": "agent", "status": "blocked", "machine_id": "m1", "machine": "alive",
+        "workspace": "Repo", "tab": "Login", "tab_named": True, "pane": "fix-login", "agent": "codex",
+        "title": "fix-login", "cwd": "~/src"}, row_of(doc62, "m1|a|w1:p1|w1:t1"))
+    check("rows-json-terminal-and-unnamed-tab", row_of(doc62, "|t|w1:p2|w1:t1") == {
+        "id": "|t|w1:p2|w1:t1", "kind": "terminal", "status": "shell", "machine_id": "", "machine": "here",
+        "workspace": "Repo", "tab": "1", "tab_named": False, "pane": "2", "agent": "", "title": "", "cwd": "/tmp"},
+        row_of(doc62, "|t|w1:p2|w1:t1"))
+    # The ids are those --rows prints before the tab (here with its own state directory: --rows writes one).
+    rt = subprocess.run([sys.executable, str(TOOL), "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, universal_newlines=True, timeout=30,
+                        env=dict(env, HERDR_PLUGIN_STATE_DIR=os.path.join(d, "text-state")))
+    text_ids = [l.split("\t", 1)[0] for l in rt.stdout.splitlines()[1:] if not l.startswith("-\t")]
+    check("rows-json-ids-are-those-of-rows", text_ids == [x["id"] for x in doc62["rows"]], (text_ids, rt.stdout[:300]))
+    check("rows-json-disabled-not-asked", not os.path.exists(os.path.join(d, "other.log")))
+    # This machine's herdr does not answer: the document says why, with no rows, and exit 1.
+    open(os.path.join(d, "local-fail"), "w").close()
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, env=env, timeout=30)
+    try:
+        bad62 = json.loads(r.stdout.decode("utf-8"))
+    except ValueError:
+        bad62 = {}
+    check("rows-json-local-down-exit-1", r.returncode == 1 and bad62.get("schema") == "switchboard-rows/1"
+          and isinstance(bad62.get("error"), str) and "herdr api snapshot failed" in bad62["error"]
+          and bad62.get("rows") == [] and bad62.get("machines", [{}])[0].get("state") == "down"
+          and r.stderr == b"", (r.returncode, r.stdout[:300], r.stderr[-200:]))
+
+# --watch --json: the first line once this machine is read, then a line only on a change.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "alive", "enabled": True},
+                                                 {"id": "m2", "label": "hung", "enabled": True}])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    write_json(os.path.join(d, "m1.json"), {"result": {"snapshot": snap([pane("w1:p1")], [agent("w1:p1", "blocked", 2)])}})
+    write_json(os.path.join(d, "m3.json"), {"result": {"snapshot": snap([pane("w1:p5")], [agent("w1:p5", "idle", 1)])}})
+    w62 = watch62(env62(d))
+    lines62 = JsonLines(w62)
+    try:
+        first = lines62.until(lambda x: True, 15)
+        check("watch-first-line-after-the-local-read", first is not None and first["schema"] == "switchboard-rows/1"
+              and first["error"] is None and isinstance(first["ts"], float)
+              and first["machines"][0] == {"id": "", "label": "here", "state": "ok", "age": None}
+              and states(first) == {"": "ok", "m1": "pending", "m2": "pending"}
+              and [x["id"] for x in first["rows"]] == ["|a|w1:p1|w1:t1", "|t|w1:p2|w1:t1"], first)
+        both = lines62.until(lambda x: states(x) == {"": "ok", "m1": "ok", "m2": "down"}, 10, since=0)
+        check("watch-remote-arrives-in-its-own-time", both is not None and both["rows"][0]["id"] == "m1|a|w1:p1|w1:t1"
+              and both["rows"][-1]["kind"] == "terminal", both and both["rows"])
+        check("watch-lines-are-json-and-flushed", not lines62.bad and lines62.docs, lines62.bad[:2])
+        # Nothing changes: no line (the heartbeat is 60 s here), although m2 is retried and fails.
+        lines62.pump(0.2)
+        n62 = len(lines62.docs)
+        lines62.pump(1.6)
+        check("watch-no-change-no-line", len(lines62.docs) == n62, [states(x) for x in lines62.docs[n62:]])
+        # A change on this machine: a new line, and inside blocked the change seen last goes first,
+        # whatever the machine.
+        loc = json.loads(json.dumps(LOCAL62))
+        loc["agents"][0].update(agent_status="blocked", state_change_seq=2)
+        write_json(os.path.join(d, "local.json"), {"result": {"snapshot": loc}})
+        moved = lines62.until(lambda x: (row_of(x, "|a|w1:p1|w1:t1") or {}).get("status") == "blocked", 5)
+        check("watch-line-on-a-change", moved is not None and moved["rows"][0]["id"] == "|a|w1:p1|w1:t1"
+              and moved["rows"][1]["id"] == "m1|a|w1:p1|w1:t1", moved and [x["id"] for x in moved["rows"]])
+        # This machine stops answering: the stream goes on, with the last rows and the reason.
+        open(os.path.join(d, "local-fail"), "w").close()
+        failed = lines62.until(lambda x: x["error"] is not None, 5)
+        check("watch-local-failure-keeps-the-rows", failed is not None and "herdr api snapshot failed" in failed["error"]
+              and failed["machines"][0]["state"] == "stale" and isinstance(failed["machines"][0]["age"], str)
+              and row_of(failed, "|a|w1:p1|w1:t1") is not None, failed)
+        os.remove(os.path.join(d, "local-fail"))
+        back = lines62.until(lambda x: x["error"] is None, 5)
+        check("watch-local-comes-back", back is not None and back["machines"][0]["state"] == "ok", back)
+        # The saved-machine list is read again: a machine added shows up, one removed goes.
+        write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "alive", "enabled": True},
+                                                     {"id": "m3", "label": "third", "enabled": True}])
+        relisted = lines62.until(lambda x: states(x) == {"": "ok", "m1": "ok", "m3": "ok"}, 8)
+        check("watch-reads-the-machine-list-again", relisted is not None and row_of(relisted, "m3|a|w1:p5|w1:t1")
+              and not any(x["machine_id"] == "m2" for x in relisted["rows"]),
+              relisted and [m["label"] for m in relisted["machines"]])
+        check("watch-machine-labels-in-list-order", relisted is not None
+              and [m["label"] for m in relisted["machines"]] == ["here", "alive", "third"], relisted and relisted["machines"])
+    finally:
+        rc62, err62 = end62(w62)
+    check("watch-sigterm-exits-0", rc62 == 0 and "Traceback" not in err62, (rc62, err62[-400:]))
+    check("watch-leaves-no-read-behind", gone_pid(os.path.join(d, "m2.pid")))
+
+# 63. How --watch --json ends: stdin's EOF, a reader that goes away, SIGINT; and the heartbeat.
+block("63. --watch --json: heartbeat, and every way it ends")
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    write_json(os.path.join(d, "machines.json"), [])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    # The heartbeat: the same document again, with a new ts. Then stdin, a pipe, closes: exit 0.
+    w63 = watch62(env62(d, SWITCHBOARD_HEARTBEAT="0.5"), stdin=subprocess.PIPE)
+    lines63 = JsonLines(w63)
+    try:
+        lines63.until(lambda x: len(lines63.docs) >= 3, 6, since=0)
+        beats = lines63.docs[:3]
+        check("watch-heartbeat", len(beats) == 3 and all(without_ts(x) == without_ts(beats[0]) for x in beats)
+              and beats[0]["ts"] < beats[1]["ts"] < beats[2]["ts"]
+              and 0.3 < beats[2]["ts"] - beats[1]["ts"] < 2.0, [x.get("ts") for x in beats])
+        w63.stdin.close()
+        t63 = _time.time()
+        try:
+            rc63 = w63.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            rc63 = None
+        check("watch-stdin-eof-exits-0", rc63 == 0 and _time.time() - t63 < 3, (rc63, _time.time() - t63))
+    finally:
+        end62(w63)
+    # stdin that is not a pipe (/dev/null) is never read for EOF; SIGINT exits 0.
+    w63b = watch62(env62(d), stdin=subprocess.DEVNULL)
+    lines63b = JsonLines(w63b)
+    first63 = lines63b.until(lambda x: True, 10)
+    lines63b.pump(1.0)
+    alive63 = w63b.poll() is None
+    rc63b, err63b = end62(w63b, _signal.SIGINT)
+    check("watch-devnull-stdin-keeps-running", first63 is not None and alive63, (first63, alive63))
+    check("watch-sigint-exits-0", rc63b == 0 and "Traceback" not in err63b and "KeyboardInterrupt" not in err63b,
+          (rc63b, err63b[-300:]))
+    # The reader goes away (its end of stdout closes): exit 0, without a word on stderr.
+    w63c = watch62(env62(d, SWITCHBOARD_HEARTBEAT="0.3"), stdin=subprocess.DEVNULL)
+    got63c = JsonLines(w63c).until(lambda x: True, 10)
+    w63c.stdout.close()
+    try:
+        rc63c = w63c.wait(timeout=6)
+        err63c = w63c.stderr.read().decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        rc63c, err63c = end62(w63c)[0], ""
+    check("watch-reader-gone-exits-0-quietly", got63c is not None and rc63c == 0 and not err63c.strip(),
+          (rc63c, err63c[-300:]))
+    # A signal while this machine's read hangs: exit 0 at once, and the read goes too.
+    w63d = watch62(env62(d))
+    lines63d = JsonLines(w63d)
+    try:
+        lines63d.until(lambda x: True, 10)
+        open(os.path.join(d, "local-hang"), "w").close()
+        end63 = _time.time() + 5
+        while not os.path.exists(os.path.join(d, "local.pid")) and _time.time() < end63:
+            _time.sleep(0.05)
+        _time.sleep(0.2)
+        t63d = _time.time()
+    finally:
+        rc63d, err63d = end62(w63d)
+    check("watch-signal-during-a-hung-read", rc63d == 0 and _time.time() - t63d < 3, (rc63d, err63d[-300:]))
+    check("watch-hung-read-ends-with-it", gone_pid(os.path.join(d, "local.pid")))
+    os.remove(os.path.join(d, "local-hang"))
+
+# 64. The JSON modes write nothing of the popup's, and nothing is in front of them.
+block("64. the JSON modes are read-only, and see no tab as in front of you")
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    state64 = os.path.join(d, "state")
+    os.makedirs(os.path.join(state64, "snapshots"))
+    # What a popup left: p1 at seq 1, seen; the focus on its tab; a cached copy of m1, 40 s old.
+    write_json(os.path.join(state64, "recency.json"), {"v": 2, "machines": {"": {"w1:p1": [1, 50.0, 0, 1, -1]}},
+                                                     "focus": {"": "w1:t1"}, "windows": {}, "read": {"": 50.0}})
+    write_json(os.path.join(state64, "snapshots", "m1.json"), {"t": _time.time() - 40, "snapshot": snap(
+        [pane("w1:p8")], [agent("w1:p8", "idle", 4, title="from-the-cache")])})
+    write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "alive", "enabled": True}])
+    write_json(os.path.join(d, "m1.json"), {"result": {"snapshot": snap([pane("w1:p8")], [agent("w1:p8", "idle", 4)])}})
+    # Since then p1 finished (seq 2, its completion) in this machine's focused tab.
+    done64 = json.loads(json.dumps(LOCAL62))
+    done64["agents"][0].update(agent_status="idle", state_change_seq=2, completion_seq=2)
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": done64}})
+    before64 = tree_of(state64)
+    env = env62(d, HERDR_PLUGIN_STATE_DIR=state64)
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=env, timeout=30)
+    try:
+        one64 = json.loads(r.stdout.decode("utf-8"))
+    except ValueError:
+        one64 = None
+    check("rows-json-focused-tab-stays-done", (row_of(one64, "|a|w1:p1|w1:t1") or {}).get("status") == "done",
+          one64 and one64["rows"])
+    check("rows-json-writes-nothing", tree_of(state64) == before64, sorted(set(tree_of(state64)) ^ set(before64)))
+    # The popup's way (--rows, which counts the focused tab as in front of you), on a copy: idle there.
+    shutil.copytree(state64, os.path.join(d, "copy"))
+    rt = subprocess.run([sys.executable, str(TOOL), "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, universal_newlines=True, timeout=30,
+                        env=dict(env, HERDR_PLUGIN_STATE_DIR=os.path.join(d, "copy")))
+    p1_line = next((l for l in rt.stdout.splitlines() if l.startswith("|a|w1:p1|")), "")
+    check("rows-text-counts-the-focused-tab-as-seen", "idle" in p1_line and "done" not in p1_line, p1_line)
+    w64 = watch62(env, stdin=subprocess.PIPE)
+    lines64 = JsonLines(w64)
+    try:
+        first64 = lines64.until(lambda x: True, 10)
+        check("watch-loads-the-cache-read-only", first64 is not None and states(first64).get("m1") == "stale"
+              and re.fullmatch(r"(4[0-9]|5[0-9]) s", first64["machines"][1]["age"] or "")
+              and (row_of(first64, "m1|a|w1:p8|w1:t1") or {}).get("title") == "from-the-cache", first64)
+        check("watch-focused-tab-stays-done", (row_of(first64, "|a|w1:p1|w1:t1") or {}).get("status") == "done",
+              first64 and first64["rows"])
+        fresh64 = lines64.until(lambda x: states(x).get("m1") == "ok", 6, since=0)
+        check("watch-fresh-read-replaces-the-cache", fresh64 is not None
+              and (row_of(fresh64, "m1|a|w1:p8|w1:t1") or {}).get("title") == "", fresh64)
+        lines64.pump(0.5)
+        check("watch-still-done-after-reads", (row_of(lines64.docs[-1], "|a|w1:p1|w1:t1") or {}).get("status") == "done",
+              lines64.docs[-1]["rows"][:2])
+        # The reader says the row was picked (after a --goto): it counts as seen in this stream.
+        w64.stdin.write(b'not json\n{"other": 1}\n{"ack": "|a|w1:p1|w1:t1"}\n')
+        w64.stdin.flush()
+        acked = lines64.until(lambda x: (row_of(x, "|a|w1:p1|w1:t1") or {}).get("status") == "idle", 5)
+        check("watch-stdin-ack-counts-as-seen", acked is not None, lines64.docs[-1]["rows"][:2])
+    finally:
+        rc64, _err = end62(w64)
+    check("watch-writes-nothing", rc64 == 0 and tree_of(state64) == before64,
+          (rc64, sorted(set(tree_of(state64)) ^ set(before64))))
+
+# The same in process: here=False is what keeps it done; readonly writes nothing; what a popup
+# saves later is taken (the work it counted as seen, at the same seq, and its windows).
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    saved64 = sb.STATE_DIR
+    sb.STATE_DIR = d
+    try:
+        def ents64(status, seq, compl=None):
+            return sb.entries_from(snap17(T1, ag17("A", status, seq, T1, compl)), "", "here", 0)
+
+        for here64, want64 in ((True, "idle"), (False, "done")):
+            lv64 = sb.Live([], ents64("working", 1), cache=False, focus=T1, here=here64)
+            lv64.fetch = lambda m="", t=None, i=None: snap17(T1, ag17("A", "idle", 2, T1, 2))
+            lv64.refresh_local()
+            check("live-here-%s-gives-%s" % (here64, want64), st(lv64.entries()) == {"A": want64}, st(lv64.entries()))
+        # A popup's record: A finished in this machine's focused tab, not seen yet (here=False).
+        writer = sb.Recency(now=100.0)
+        writer.observe("", ents64("working", 1), now=100.0, focus=T1)
+        writer.observe("", ents64("idle", 2, 2), now=101.0, focus=T1)
+        path64 = os.path.join(d, "recency.json")
+        before = open(path64).read()
+        quiet = sb.Recency(now=150.0, readonly=True)
+        e64q = ents64("idle", 2, 2)
+        quiet.observe("", e64q, now=150.0, focus=T2)
+        quiet.saw_window("100x30", now=150.0)
+        quiet.ack_tab("", T1, e64q)
+        check("readonly-recency-writes-nothing", open(path64).read() == before
+              and st(quiet.apply(e64q)) == {"A": "idle"}, (st(e64q), open(path64).read() == before))
+        reader = sb.Recency(now=200.0, readonly=True)
+        e64 = ents64("idle", 2, 2)
+        reader.observe("", e64, now=200.0, focus=T1)
+        check("readonly-reader-loads-done", st(e64) == {"A": "done"}, st(e64))
+        lagging = sb.Recency(now=210.0, readonly=True)  # another reader, that will stay at seq 2
+        e64b = ents64("idle", 2, 2)
+        lagging.observe("", e64b, now=210.0, focus=T1)
+        check("adopt-nothing-new", reader.adopt_saved() is False and st(reader.apply(e64)) == {"A": "done"})
+        writer.ack_tab("", T1, ents64("idle", 2, 2))
+        writer.saw_window("120x50", now=102.0)
+        check("adopt-what-the-popup-saw", reader.adopt_saved() is True and "120x50" in reader.windows
+              and st(reader.apply(e64)) == {"A": "idle"}, (reader.windows, st(e64)))
+        # The popup moves on to a newer piece of work (seq 4) and sees it; the other reader still
+        # shows seq 2, not seen: the popup's mark is for another piece of work and is not taken.
+        writer.observe("", ents64("working", 3), now=103.0, focus=T1)
+        writer.observe("", ents64("idle", 4, 4), now=104.0, focus=T1)
+        writer.ack_tab("", T1, ents64("idle", 4, 4))
+        lagging.adopt_saved()
+        check("adopt-only-at-the-same-seq", st(lagging.apply(e64b)) == {"A": "done"} and "120x50" in lagging.windows,
+              (st(e64b), lagging.windows))
+    finally:
+        sb.STATE_DIR = saved64
+
+def _raises(fn, *args):
+    try:
+        fn(*args)
+    except (ValueError, TypeError):
+        return True
+    return False
+
+
+# 65. --goto: Enter's work for a program outside the popup, one JSON line, never fzf actions.
+block("65. --goto")
+FAKE65 = ('#!/bin/sh\nD="%(d)s"\necho "$*" >> "$D/calls.log"\ncase "$*" in\n'
+          '  "machine list --json") cat "$D/machines.json" ;;\n'
+          '  "api snapshot") cat "$D/local.json" ;;\n'
+          '  "--machine m1 api snapshot") cat "$D/m1.json" ;;\n'
+          '  "--machine m2 api snapshot") exec sleep 300 ;;\n'
+          '  *focus*) [ -f "$D/focus-fails" ] && exit 1; exit 0 ;;\n'
+          '  *rename*) exit 0 ;;\n'
+          '  *) exit 2 ;;\nesac\n')
+
+
+def goto65(d, row, **extra):
+    r = subprocess.run([sys.executable, str(TOOL), "--goto", row], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, timeout=30,
+                       env=dict(os.environ, HERDR_BIN_PATH=os.path.join(d, "herdr"), SWITCHBOARD_LABEL="here",
+                                HERDR_PLUGIN_STATE_DIR=os.path.join(d, "state"), **extra))
+    out = r.stdout.decode("utf-8")
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        doc = None
+    one = doc is not None and out.count("\n") == 1 and set(doc) == {"ok", "method", "message"} \
+        and isinstance(doc["message"], str) and doc["message"]
+    return r.returncode, doc if one else None, out
+
+
+def calls65(d):
+    path = os.path.join(d, "calls.log")
+    got = open(path).read().splitlines() if os.path.exists(path) else []
+    if os.path.exists(path):
+        os.remove(path)
+    return got
+
+
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    executable(os.path.join(d, "herdr"), FAKE65 % {"d": d})
+    write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "box1", "enabled": True}])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    write_json(os.path.join(d, "m1.json"), {"result": {"snapshot": snap([pane("w1:p1")], [agent("w1:p1", "idle", 1)])}})
+    rc, doc, out = goto65(d, "|a|w1:p1|w1:t1")
+    got = calls65(d)
+    check("goto-local-agent", rc == 0 and doc == {"ok": True, "method": "local", "message": "focused it on here"}
+          and "agent focus w1:p1" in got and not any("--machine" in c for c in got), (rc, out, got))
+    rc, doc, out = goto65(d, "|t|w1:p2|w1:t4")
+    check("goto-local-terminal", rc == 0 and doc and doc["method"] == "local" and "tab focus w1:t4" in calls65(d),
+          (rc, out))
+    rc, doc, out = goto65(d, "m1|a|w1:p1|w1:t1")
+    got = calls65(d)
+    check("goto-remote-focus", rc == 0 and doc == {"ok": True, "method": "focus",
+                                                  "message": "ready on box1: switch to that machine to see it"}
+          and "--machine m1 agent focus w1:p1" in got, (rc, out, got))
+    check("goto-never-prints-fzf-actions", not any(w in out for w in ("accept", "change-footer", "transform")), out)
+    open(os.path.join(d, "focus-fails"), "w").close()
+    rc, doc, out = goto65(d, "|a|w1:p1|w1:t1")
+    check("goto-local-failure", rc == 1 and doc and doc["ok"] is False and doc["method"] == "local", (rc, out))
+    rc, doc, out = goto65(d, "m1|t|w1:p1|w1:t1")
+    check("goto-remote-failure", rc == 1 and doc and doc["ok"] is False and doc["method"] == "focus"
+          and "--machine m1 tab focus w1:t1" in calls65(d), (rc, out))
+    os.remove(os.path.join(d, "focus-fails"))
+    for bad in ("nonsense", "m1|x|w1:p1|w1:t1", "|a|--help|w1:t1", "-x|a|w1:p1|w1:t1"):
+        rc, doc, out = goto65(d, bad)
+        check("goto-refuses %s" % bad, rc == 1 and doc and doc["ok"] is False and not calls65(d), (rc, out))
+    r = subprocess.run([sys.executable, str(TOOL), "--demo", "--goto", "workstation|a|w1:p3|w1:t2"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, universal_newlines=True, timeout=30)
+    check("goto-demo", r.returncode == 0 and json.loads(r.stdout or "{}").get("message", "").startswith("demo:"),
+          r.stdout)
+
+# The jump, in process: a herdr window in Ghostty whose keys are [jump]'s, a fake osascript.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    fh65 = executable(os.path.join(d, "herdr"), FAKE65 % {"d": d})
+    osa_log = os.path.join(d, "osa.log")
+    fosa = executable(os.path.join(d, "osascript"), '#!/bin/sh\nprintf "%%s\\n----\\n" "$2" >> "%s"\n' % osa_log)
+    write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "box1", "enabled": True}])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    write_json(os.path.join(d, "m1.json"), {"result": {"snapshot": snap(
+        [pane("w1:p1"), pane("w1:p2")], [agent("w1:p1", "idle", 1, title="fix-login"), agent("w1:p2", "idle", 1)])}})
+
+    def osa65():
+        got = open(osa_log).read().split("\n----\n") if os.path.exists(osa_log) else []
+        if os.path.exists(osa_log):
+            os.remove(osa_log)
+        return [s for s in got if s.strip()]
+
+    class Out65:
+        def __init__(self):
+            self.data = b""
+
+        def write(self, b):
+            self.data += b
+
+        def flush(self):
+            pass
+
+    def goto_in(row):
+        out = Out65()
+        rc = sb.goto(row, out=out, platform="darwin")
+        try:
+            return rc, json.loads(out.data.decode("utf-8"))
+        except ValueError:
+            return rc, out.data
+
+    saved65 = (sb.HERDR, sb.OSASCRIPT, sb.ghostty_window, sb.window_keys_match, sb.STATE_DIR, sb.JUMP_ENABLED,
+               os.environ.pop("SWITCHBOARD_NO_JUMP", None), os.environ.get("SWITCHBOARD_LABEL"))
+    sb.HERDR, sb.OSASCRIPT, sb.STATE_DIR = str(fh65), str(fosa), os.path.join(d, "state")
+    os.environ["SWITCHBOARD_LABEL"] = "here"
+    keys65 = []
+    sb.ghostty_window = lambda ps_text=None, atime=None: (60526, "/dev/ttys000", ["herdr"])
+    sb.window_keys_match = lambda keys, window, env_of=None: keys65.append(keys) or True
+    try:
+        rc, doc = goto_in("m1|a|w1:p1|w1:t1")
+        scripts, got = osa65(), calls65(d)
+        check("goto-jumps", rc == 0 and doc == {"ok": True, "method": "jump",
+                                                "message": "the herdr window went to it on box1"}, (rc, doc))
+        check("goto-jump-checks-the-keys", keys65 == [sb.JUMP_KEYS], keys65)
+        check("goto-jump-brings-the-window-forward-then-types",
+              len(scripts) == 2 and 'tty is "/dev/ttys000"' in scripts[0] and "focus t" in scripts[0]
+              and "activate" in scripts[0] and "perform action" not in scripts[0]
+              and "perform action" in scripts[1] and "fix-login" in scripts[1], scripts)
+        check("goto-jump-reads-every-machine-and-focuses-there", "api snapshot" in got
+              and "--machine m1 api snapshot" in got and got[-1] == "--machine m1 agent focus w1:p1"
+              and not any("rename" in c for c in got), got)
+        # A pane whose title is not unique, with every machine read: a temporary name, restored.
+        rc, doc = goto_in("m1|a|w1:p2|w1:t1")
+        got = calls65(d)
+        osa65()
+        check("goto-jump-renames-when-not-unique", rc == 0 and doc["method"] == "jump"
+              and any(c.startswith("--machine m1 pane rename w1:p2 sbj") for c in got)
+              and "--machine m1 pane rename w1:p2 --clear" in got, got)
+        # The pane left its machine: nothing is typed.
+        rc, doc = goto_in("m1|a|w1:p7|w1:t1")
+        check("goto-jump-gone", rc == 1 and doc["ok"] is False and doc["method"] == "jump" and not osa65()
+              and not any("focus" in c or "rename" in c for c in calls65(d)), doc)
+        # The window's keys are not [jump]'s: no typing, the API focus, the window still comes forward.
+        sb.window_keys_match = lambda keys, window, env_of=None: False
+        rc, doc = goto_in("m1|a|w1:p1|w1:t1")
+        scripts = osa65()
+        check("goto-keys-differ-focuses", rc == 0 and doc["method"] == "focus" and len(scripts) == 1
+              and "activate" in scripts[0] and "--machine m1 agent focus w1:p1" in calls65(d), (doc, scripts))
+        sb.window_keys_match = lambda keys, window, env_of=None: True
+        # The jump off: the same.
+        sb.JUMP_ENABLED = False
+        rc, doc = goto_in("m1|a|w1:p1|w1:t1")
+        scripts = osa65()
+        check("goto-jump-off-focuses", rc == 0 and doc["method"] == "focus" and len(scripts) == 1
+              and "perform action" not in scripts[0], (doc, scripts))
+        sb.JUMP_ENABLED = True
+        # No herdr window in Ghostty: the API focus, and no osascript at all.
+        sb.ghostty_window = lambda ps_text=None, atime=None: None
+        rc, doc = goto_in("m1|a|w1:p1|w1:t1")
+        check("goto-no-window-focuses", rc == 0 and doc["method"] == "focus" and not osa65(), doc)
+        # A local row with a window: the local focus, and the window comes forward.
+        sb.ghostty_window = lambda ps_text=None, atime=None: (60526, "/dev/ttys000", ["herdr"])
+        rc, doc = goto_in("|a|w1:p1|w1:t1")
+        scripts, got = osa65(), calls65(d)
+        check("goto-local-brings-the-window-forward", rc == 0 and doc["method"] == "local" and len(scripts) == 1
+              and "activate" in scripts[0] and "agent focus w1:p1" in got, (doc, scripts, got))
+        # A machine that does not answer in time: the query cannot be known to be unique, so the
+        # pane takes a temporary name although its title is unique among the machines that did.
+        write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "box1", "enabled": True},
+                                                     {"id": "m2", "label": "box2", "enabled": True}])
+        saved65b = (sb.GOTO_READ_WAIT, sb.REMOTE_TIMEOUT, sb.herdr_on_bound)
+        sb.GOTO_READ_WAIT, sb.REMOTE_TIMEOUT = 0.5, 1.0
+        try:
+            calls65(d)
+            rc, doc = goto_in("m1|a|w1:p1|w1:t1")
+            got = calls65(d)
+            osa65()
+            check("goto-jump-renames-when-a-machine-did-not-answer", rc == 0 and doc["method"] == "jump"
+                  and any(c.startswith("--machine m1 pane rename w1:p1 sbj") for c in got), got)
+            # --rows --json: a read still running when the wait is over is down, not pending.
+            sb.herdr_on_bound = lambda timeout: 0.5
+            out65b = Out65()
+            rc65b = sb.rows_json(out=out65b)
+            doc65b = json.loads(out65b.data.decode("utf-8"))
+            check("rows-json-a-machine-not-answering-in-time-is-down", rc65b == 0
+                  and states(doc65b) == {"": "ok", "m1": "ok", "m2": "down"}, states(doc65b))
+        finally:
+            sb.GOTO_READ_WAIT, sb.REMOTE_TIMEOUT, sb.herdr_on_bound = saved65b
+            write_json(os.path.join(d, "machines.json"), [{"id": "m1", "label": "box1", "enabled": True}])
+        # Not on macOS: no window is looked for.
+        looked = []
+        sb.ghostty_window = lambda ps_text=None, atime=None: looked.append(1)
+        out65 = Out65()
+        sb.goto("m1|a|w1:p1|w1:t1", out=out65, platform="linux")
+        check("goto-not-on-macos-looks-for-no-window", not looked and b'"method":"focus"' in out65.data, out65.data)
+        check("front-script-refuses-a-strange-tty", all(_raises(sb.ghostty_front_script, t)
+                                                        for t in ("/dev/tty; rm", 'x" & quit', None)))
+    finally:
+        (sb.HERDR, sb.OSASCRIPT, sb.ghostty_window, sb.window_keys_match, sb.STATE_DIR, sb.JUMP_ENABLED) = saved65[:6]
+        if saved65[6] is not None:
+            os.environ["SWITCHBOARD_NO_JUMP"] = saved65[6]
+        if saved65[7] is None:
+            os.environ.pop("SWITCHBOARD_LABEL", None)
+        else:
+            os.environ["SWITCHBOARD_LABEL"] = saved65[7]
+
+# 66. Outside herdr, the JSON modes and --goto read the popup's config and state; the other
+# modes are as before. --watch and --goto without what they need say how to use them.
+block("66. the popup's directories, and usage")
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    home66 = os.path.join(d, "home")
+    cfg66 = os.path.join(home66, ".config", "herdr", "plugins", "config", "trustxai.switchboard")
+    st66 = os.path.join(home66, ".local", "state", "herdr", "plugins", "trustxai.switchboard")
+    os.makedirs(cfg66)
+    os.makedirs(st66)
+    with open(os.path.join(cfg66, "config.toml"), "w") as f:
+        f.write('local_label = "workstation"\n')
+    executable(os.path.join(d, "herdr"), FAKE62 % {"d": d})
+    write_json(os.path.join(d, "machines.json"), [])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": LOCAL62}})
+    env66 = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "XDG_CONFIG", "XDG_STATE"))
+             and k != "SWITCHBOARD_LABEL"}
+    env66.update(HOME=home66, HERDR_BIN_PATH=os.path.join(d, "herdr"))
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       universal_newlines=True, env=env66, timeout=30)
+    try:
+        lab66 = json.loads(r.stdout)["machines"][0]["label"]
+    except (ValueError, KeyError, IndexError):
+        lab66 = None
+    check("json-modes-read-the-popups-config", lab66 == "workstation", (lab66, r.stdout[:200]))
+    check("json-modes-write-nothing-there", os.listdir(st66) == [], os.listdir(st66))
+    r = subprocess.run([sys.executable, str(TOOL), "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       universal_newlines=True, env=env66, timeout=30)
+    check("rows-text-keeps-its-own-directories", r.returncode == 0 and "workstation" not in r.stdout
+          and os.listdir(st66) == [], r.stdout[:200])
+    r = subprocess.run([sys.executable, str(TOOL), "--json", "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       universal_newlines=True, timeout=30, env=env66)
+    check("json-flag-in-either-place", r.stdout.startswith('{"schema":"switchboard-rows/1"'), r.stdout[:100])
+for args66 in (["--watch"], ["--goto"], ["--json"], ["--goto", "a", "b"], ["--watch", "--rows"]):
+    r = subprocess.run([sys.executable, str(TOOL)] + args66, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+    check("usage-for %s" % " ".join(args66), r.returncode == 2 and r.stdout == "" and "--watch --json" in r.stderr,
+          (r.returncode, r.stdout[:100], r.stderr[:100]))
+# Lone surrogates from a snapshot cannot break a line: valid UTF-8, valid JSON.
+buf66 = _io.BytesIO()
+sb.write_json_line(buf66, {"x": "a\ud800b"})
+check("json-line-is-valid-utf8", json.loads(buf66.getvalue().decode("utf-8")) == {"x": "a?b"}, buf66.getvalue())
 
 sb.ssh_mux()
 check("ssh-sockets-under-the-test-root", sb._SSH_DIR and sb._SSH_DIR[0]

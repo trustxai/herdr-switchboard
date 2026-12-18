@@ -4,6 +4,9 @@
     switchboard                 the popup: fzf over the rows (what the plugin pane runs)
     switchboard --demo          the same interface over bundled fixtures: no herdr, no ssh
     switchboard --rows          print the rows without fzf
+    switchboard --rows --json   the rows as one JSON document (switchboard-rows/1)
+    switchboard --watch --json  one such document per line, each time the rows change
+    switchboard --goto ID       go to a row as Enter does, for a program that shows the rows
     switchboard --preview ID    the preview of one row (fzf calls this)
     switchboard --version
 
@@ -164,11 +167,21 @@ STRINGS = {
         "demo_nothing": "demo: nothing selected",
         "colors_rejected": "fzf rejected the colours in the config, so the defaults are in use",
         "fzf_failed": "fzf could not start: %s",
+        "goto_bad_row": "not a row: %s",
+        "goto_local": "focused it on %s",
+        "goto_jumped": "the herdr window went to it on %s",
+        "goto_ready": "ready on %s: switch to that machine to see it",
+        "goto_failed": "could not focus it on %s",
+        "goto_typing_failed": "could not type into the herdr window; asked %s to focus it",
+        "goto_gone": "that pane is no longer on %s",
         "usage": (
             "switchboard: every herdr agent, on every saved machine, in one popup.\n\n"
             "    switchboard                 the popup (what the plugin pane runs)\n"
             "    switchboard --demo          the same interface over bundled fixtures\n"
             "    switchboard --rows          print the rows without fzf\n"
+            "    switchboard --rows --json   the rows as one JSON document\n"
+            "    switchboard --watch --json  one JSON document per line, each time the rows change\n"
+            "    switchboard --goto ID       go to a row, as Enter does\n"
             "    switchboard --version\n\n"
             "Config: %s\n"),
         "cfg_unknown": "unknown option %s (ignored)",
@@ -245,11 +258,21 @@ STRINGS = {
         "demo_nothing": "demo: no se eligió nada",
         "colors_rejected": "fzf rechazó los colores de la config, así que se usan los de por defecto",
         "fzf_failed": "fzf no pudo arrancar: %s",
+        "goto_bad_row": "no es una fila: %s",
+        "goto_local": "enfocada en %s",
+        "goto_jumped": "la ventana de herdr fue a ella en %s",
+        "goto_ready": "lista en %s: pasá a esa máquina para verla",
+        "goto_failed": "no se pudo enfocar en %s",
+        "goto_typing_failed": "no se pudo escribir en la ventana de herdr; se le pidió a %s que la enfoque",
+        "goto_gone": "esa pane ya no está en %s",
         "usage": (
             "switchboard: todos los agentes de herdr, de todas las máquinas guardadas, en un popup.\n\n"
             "    switchboard                 el popup (lo que corre la pane del plugin)\n"
             "    switchboard --demo          la misma interfaz con datos de ejemplo\n"
             "    switchboard --rows          las filas, sin fzf\n"
+            "    switchboard --rows --json   las filas en un documento JSON\n"
+            "    switchboard --watch --json  un documento JSON por línea, cada vez que cambian las filas\n"
+            "    switchboard --goto ID       ir a una fila, como hace Enter\n"
             "    switchboard --version\n\n"
             "Config: %s\n"),
         "cfg_unknown": "opción desconocida %s (se ignora)",
@@ -713,10 +736,48 @@ def configure(cfg, warning=None):
     JUMP_KEYS = keys or goto_keys(DEFAULTS["jump"]["prefix"], DEFAULTS["jump"]["goto"])
 
 
-try:
-    configure(*load_config())
-except Exception as _exc:  # the config must not stop modes that do not even need it
-    configure(copymod.deepcopy(DEFAULTS), tr("config_warning", config_path(), type(_exc).__name__))
+def reconfigure():
+    """Load the config again (its location may have changed) and apply it. A config that
+    cannot be loaded at all leaves the defaults and one warning, as at import."""
+    try:
+        configure(*load_config())
+    except Exception as exc:  # the config must not stop modes that do not even need it
+        configure(copymod.deepcopy(DEFAULTS), tr("config_warning", config_path(), type(exc).__name__))
+
+
+reconfigure()
+
+
+def herdr_plugin_dirs(env=None):
+    """(config directory, state directory) that herdr gives this plugin, each only when it
+    exists, else None. As herdr 0.9.5 lays them out on Linux and macOS:
+    $XDG_CONFIG_HOME/herdr/plugins/config/<id> (~/.config when unset) and
+    $XDG_STATE_HOME/herdr/plugins/<id> (~/.local/state when unset)."""
+    env = os.environ if env is None else env
+    home = env.get("HOME") or os.path.expanduser("~")
+    cfg = os.path.join(env.get("XDG_CONFIG_HOME") or os.path.join(home, ".config"), "herdr", "plugins", "config",
+                       PLUGIN_ID)
+    st = os.path.join(env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state"), "herdr", "plugins", PLUGIN_ID)
+    return (cfg if os.path.isdir(cfg) else None), (st if os.path.isdir(st) else None)
+
+
+def use_plugin_dirs():
+    """For the modes another program runs outside herdr (--rows --json, --watch --json, --goto):
+    the config and the state the popup uses. Inside herdr, HERDR_PLUGIN_CONFIG_DIR and
+    HERDR_PLUGIN_STATE_DIR say where they are; outside it they are not set, and the XDG
+    fallback (config_path, state_dir) would read another config and another record of what was
+    seen, so `done`, the order, the jump's keys and the labels would differ from the popup's.
+    Each variable that is not set takes herdr's directory for this plugin when that exists."""
+    global STATE_DIR
+    cfg, st = herdr_plugin_dirs()
+    changed = False
+    for name, path in (("HERDR_PLUGIN_CONFIG_DIR", cfg), ("HERDR_PLUGIN_STATE_DIR", st)):
+        if path and not os.environ.get(name):
+            os.environ[name] = path
+            changed = True
+    if changed:
+        reconfigure()
+        STATE_DIR = state_dir()
 
 # --- rows -------------------------------------------------------------------------------
 
@@ -1212,10 +1273,18 @@ MACHINE_LIST_TIMEOUT = 3  # seconds for `herdr machine list` (saved_machines)
 def saved_machines():
     """The enabled saved machines, with ids herdr would produce and labels made plain."""
     try:
-        ms = json.loads(herdr(["machine", "list", "--json"], MACHINE_LIST_TIMEOUT))
+        return read_saved_machines()
     except Exception:
         return []
-    return [dict(m, label=clean(m.get("label")) or m["id"]) for m in (ms if isinstance(ms, list) else [])
+
+
+def read_saved_machines():
+    """saved_machines(), except that a failed read raises instead of saying there are none:
+    a list kept up to date (--watch --json) must not lose every machine to one failed read."""
+    ms = json.loads(herdr(["machine", "list", "--json"], MACHINE_LIST_TIMEOUT))
+    if not isinstance(ms, list):
+        raise ValueError("herdr machine list: not a list")
+    return [dict(m, label=clean(m.get("label")) or m["id"]) for m in ms
             if isinstance(m, dict) and m.get("enabled") and safe_id(m.get("id"))]
 
 
@@ -1360,8 +1429,13 @@ class Recency:
     everything counts as seen.
     """
 
-    def __init__(self, persist=True, now=None):
+    def __init__(self, persist=True, now=None, readonly=False):
         self.path = os.path.join(STATE_DIR, "recency.json") if persist else None
+        # readonly: the record on disk is read (here and in adopt_saved) and never written. The
+        # JSON modes use it: a reader that runs beside the popup must not change its record.
+        self.readonly = readonly
+        self.saved_key = None   # (mtime, size, inode) of the file adopt_saved() last read
+        self.saved_acks = {}    # machine -> {pane: (seq, seen up to seq)} from that read
         self.opened = now or time.time()
         # machine -> {pane: [seq, time seen, rank, seen up to seq, seq the server said done]}
         self.seen = {}
@@ -1554,8 +1628,48 @@ class Recency:
             return self.floor
         return min(r, self.opened)
 
-    def _save(self):
+    def adopt_saved(self):
+        """For a reader that never writes (readonly, --watch --json): take from the file what a
+        popup, or --goto, recorded since the last look. Only two things: the windows the popup
+        was opened from (what they drew counts as seen), and the finished work it counted as
+        seen, for an agent this reader knows at the same state_change_seq (a mark only rises).
+        The order, the focus and everything else stay this reader's own. The file is read again
+        only when it changed; its marks are applied on every call, so a seq this reader observes
+        after the popup does still finds them. True when a mark or the windows changed."""
         if not self.path:
+            return False
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return False
+        changed = False
+        key = (st.st_mtime_ns, st.st_size, st.st_ino)
+        if key != self.saved_key:
+            try:
+                with open(self.path) as f:
+                    d = json.load(f)
+                acks = {str(m): {str(p): (int(v[0]), int(v[3]) if len(v) > 3 else int(v[0]))
+                                 for p, v in panes.items()}
+                        for m, panes in d["machines"].items()}
+                windows = {s: float(t) for s, t in (d.get("windows") or {}).items() if _size(s) == s}
+            except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+                return False  # half written, or not ours: the next look tries again
+            with self.lock:
+                self.saved_key, self.saved_acks = key, acks
+                changed = windows != self.windows
+                self.windows = windows
+        with self.lock:
+            for machine, panes in self.saved_acks.items():
+                known = self.seen.get(machine, {})
+                for pane, (seq, ack) in panes.items():
+                    k = known.get(pane)
+                    if k and k[0] == seq and k[3] < ack <= seq:
+                        k[3] = ack
+                        changed = True
+        return changed
+
+    def _save(self):
+        if not self.path or self.readonly:
             return
 
         def write():
@@ -1575,6 +1689,26 @@ def local_label():
         or LOCAL_LABEL or socket.gethostname().split(".")[0]
 
 
+def read_parallel(machines, read, wait=None):
+    """Call read(i, m) for each saved machine, each in a thread of its own, and wait for them:
+    at most the worst a remote read may take, or `wait` seconds when given. A read still
+    running after that is abandoned (a daemon thread; what it started dies at exit)."""
+    threads = [threading.Thread(target=read, args=(i, m), daemon=True) for i, m in enumerate(machines)]
+    for t in threads:
+        t.start()
+    # Each read bounds itself; this backstop only covers the worst a read may take.
+    deadline = time.time() + (herdr_on_bound(REMOTE_TIMEOUT) if wait is None else wait)
+    for t in threads:
+        t.join(max(0.0, deadline - time.time()))
+
+
+def local_failure(exc):
+    """What to say when this machine's herdr did not answer with a snapshot."""
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return tr("rows_timeout", "%g" % LOCAL_TIMEOUT, config_path())
+    return tr("rows_failed", clean(str(exc)))
+
+
 def collect(with_remote):
     """(entries, remote machines, offline ones). Remote machines are read in parallel."""
     machines = saved_machines() if with_remote else []
@@ -1591,13 +1725,7 @@ def collect(with_remote):
         except Exception:
             results[i] = None
 
-    threads = [threading.Thread(target=fetch, args=(i, m), daemon=True) for i, m in enumerate(machines)]
-    for t in threads:
-        t.start()
-    # Each read bounds itself; this backstop only covers the worst a read may take.
-    deadline = time.time() + herdr_on_bound(REMOTE_TIMEOUT)
-    for t in threads:
-        t.join(max(0.0, deadline - time.time()))
+    read_parallel(machines, fetch)
     for i, m in enumerate(machines):
         if results.get(i) is None:
             down.append(m["label"])
@@ -1626,17 +1754,29 @@ class Live:
     """
 
     def __init__(self, machines, local_entries, fetch=None, cache=True, recency=None, focus=None,
-                 window=None):
+                 window=None, here=True, readonly=False):
         self.machines = machines
-        self.recency = recency or Recency(persist=cache)
+        # readonly (the JSON modes): the cache and recency.json are read, never written.
+        self.readonly = readonly
+        self.recency = recency or Recency(persist=cache, readonly=readonly)
+        # here: this machine's focused tab is the one in front of you. True for the popup, which
+        # you just opened from there; False for a reader in the background (--watch --json),
+        # which cannot know whether anyone is looking.
+        self.here = here
         # window: the size of this machine's focused tab when the popup opened, which is the
         # size of the window it was opened from.
         self.recency.saw_window(window)
         # focus: this machine's focused tab when the popup opened, the one in front of you.
-        self.recency.observe(LOCAL, local_entries, focus=focus, here=True)
-        self.local = local_entries
+        # local_entries None: this machine was not read yet (refresh_local reads it).
+        if local_entries is not None:
+            self.recency.observe(LOCAL, local_entries, focus=focus, here=here)
+        self.local = local_entries if local_entries is not None else []
+        self.local_at = time.time() if local_entries is not None else None  # its last good read
+        self.local_error = None  # what the last read of this machine failed with, or None
         self.remote = {}  # id -> entries, or None when it never answered
         self.stale = {}   # id -> "40 s": what is shown comes from the cache, that old
+        self.rows_at = {}  # id -> when the rows shown were read (from the cache: when it was saved)
+        self.failing = set()  # ids whose last read failed while older rows are shown
         self.fetch = fetch or snapshot
         self.cache = cache
         self.lock = threading.Lock()
@@ -1652,6 +1792,7 @@ class Live:
                     self.remote[m["id"]] = self.recency.apply(
                         entries_from(cached[0], m["id"], m["label"], i + 1))
                     self.stale[m["id"]] = fmt_age(cached[1])
+                    self.rows_at[m["id"]] = time.time() - cached[1]
                 except Exception:
                     pass
 
@@ -1661,13 +1802,18 @@ class Live:
             if not isinstance(snap, dict):
                 raise ValueError("not a snapshot")
             entries = entries_from(snap, LOCAL, local_label(), 0)
-        except Exception:
+        except Exception as exc:
+            with self.lock:
+                self.local_error = local_failure(exc)
             return  # keep the rows of the last good read
-        self.recency.observe(LOCAL, entries, focus=focused_tab(snap), here=True)
+        self.recency.observe(LOCAL, entries, focus=focused_tab(snap), here=self.here)
         with self.lock:
             self.local = entries
+            self.local_at, self.local_error = time.time(), None
 
-    def refresh_remote(self, i, m, acks=None):
+    def refresh_remote(self, i, m, acks=None, current=None):
+        """Read that machine and keep its rows. current: called once the read is back; when it
+        says False (the machine left the list meanwhile), the read is dropped."""
         try:
             snap = self.fetch(m["id"], REMOTE_TIMEOUT, m)
             if not isinstance(snap, dict):
@@ -1675,7 +1821,9 @@ class Live:
             entries = entries_from(snap, m["id"], m["label"], i + 1)
         except Exception:  # a malformed answer counts as no answer
             snap = entries = None
-        if snap is not None and self.cache:
+        if current is not None and not current():
+            return
+        if snap is not None and self.cache and not self.readonly:
             save_cache(m["id"], snap)
         # Acks written while this read was under way are applied before it is observed: the
         # read may already show the tab Enter moved to (see remote_loop in watch()).
@@ -1687,21 +1835,78 @@ class Live:
             if entries is not None:
                 self.remote[m["id"]] = entries
                 self.stale.pop(m["id"], None)
+                self.rows_at[m["id"]] = time.time()
+                self.failing.discard(m["id"])
             elif self.remote.get(m["id"]) is None:
                 self.remote[m["id"]] = None
+            else:
+                self.failing.add(m["id"])
+
+    def set_machines(self, machines):
+        """The saved machines changed (--watch --json reads the list again): forget the rows of
+        those that left it."""
+        with self.lock:
+            self.machines = machines
+            ids = set(m["id"] for m in machines)
+            for held in (self.remote, self.stale, self.rows_at):
+                for gone in [k for k in held if k not in ids]:
+                    del held[gone]
+            self.failing &= ids
 
     def entries(self):
         with self.lock:
             return list(self.local) + [e for v in self.remote.values() if v for e in v]
+
+    def reapply(self):
+        """Show the current record on the rows (after an ack, or what adopt_saved took)."""
+        with self.lock:
+            self.recency.apply(list(self.local) + [e for v in self.remote.values() if v for e in v])
 
     def ack(self, machine, tab):
         """A row of that tab was picked somewhere else (the Enter of a remote row): what
         finished there counts as seen, and the rows show it at once."""
         entries = self.entries()
         dirty = self.recency.ack_tab(machine, tab, entries)
-        with self.lock:
-            self.recency.apply(list(self.local) + [e for v in self.remote.values() if v for e in v])
+        self.reapply()
         return dirty
+
+    def document(self, now=None, final=False):
+        """The rows as a switchboard-rows/1 document (see rows_document), with ts None.
+
+        Each machine's state: ok, pending (not answered yet; after a one-shot read is over,
+        final, a machine that never answered is down instead), stale (the rows shown are
+        older: from the cache, or the last read failed; age says how old, as fmt_age), or
+        down (never answered). This machine is ok, stale (its last read failed and its last
+        rows are kept) or down (no read ever answered); error then says why."""
+        now = time.time() if now is None else now
+
+        def age(at):
+            return fmt_age(int(max(0.0, now - at)))
+
+        with self.lock:
+            if self.local_at is None:
+                here = ("down", None)
+            elif self.local_error:
+                here = ("stale", age(self.local_at))
+            else:
+                here = ("ok", None)
+            machines = [{"id": LOCAL, "label": clean(local_label()), "state": here[0], "age": here[1]}]
+            entries = list(self.local)
+            for m in self.machines:
+                rows = self.remote.get(m["id"])
+                state, when = ("down" if final else "pending"), None
+                if rows is not None:
+                    entries += rows
+                    if m["id"] in self.stale or m["id"] in self.failing:
+                        state, when = "stale", age(self.rows_at.get(m["id"], now))
+                    else:
+                        state = "ok"
+                elif m["id"] in self.remote:
+                    state = "down"
+                machines.append({"id": m["id"], "label": m["label"], "state": state, "age": when})
+            rows = [json_row(e) for e in sorted(entries, key=sort_key)]
+            error = self.local_error
+        return rows_document(rows, machines, error)
 
     def consume_acks(self, path):
         """Apply the tabs `--enter` wrote to `path`.
@@ -3108,9 +3313,10 @@ def jump(label, kind, pane, tab, query, rename, old_label, keys=None, wait=0.15,
     return 0 if typed else 2
 
 
-def jump_argv(target, label, entries):
-    """The --jump arguments for that row."""
-    query = goto_query(target, entries)
+def jump_argv(target, label, entries, sure=True):
+    """The --jump arguments for that row. sure=False: entries may lack a machine, so a query
+    that is unique among them may not be unique in the Goto; the pane gets a temporary name."""
+    query = goto_query(target, entries) if sure else None
     rename = query is None
     if rename:
         query = "sbj" + base64.b32encode(os.urandom(5)).decode("ascii").lower().rstrip("=")
@@ -3652,6 +3858,402 @@ def launch_jump(args, client, helper=None):
     return True
 
 
+# --- JSON for other programs --------------------------------------------------------------
+#
+# --rows --json, --watch --json and --goto: the rows and Enter for a program that shows them
+# somewhere else, such as a floating window. The format is in docs/json.md. These modes write
+# nothing the popup keeps (recency.json, the snapshot cache, acks), except --goto's ack, the one
+# record the popup's own Enter makes.
+
+SCHEMA = "switchboard-rows/1"
+HEARTBEAT_EVERY = 30.0  # seconds: --watch --json repeats an unchanged document this often
+MACHINES_EVERY = 60.0   # seconds between two reads of the saved-machine list in --watch --json
+GOTO_READ_WAIT = 3.0    # seconds --goto waits for the rows of every machine before it types a query
+
+
+def json_row(e):
+    """One row of the document. Every string is plain already: entries_from cleaned them."""
+    return {
+        "id": make_id(e["machine"], e["kind"], e["pane"], e["tab"]),
+        "kind": "agent" if e["kind"] == "a" else "terminal",
+        "status": e["status"],  # done is Switchboard's (Recency.apply); shell for a terminal
+        "machine_id": e["machine"],
+        "machine": e["machine_label"],
+        "workspace": e["ws_label"],
+        "tab": e["tab_name"] or e["tab_auto"],
+        "tab_named": bool(e["tab_name"]),
+        "pane": pane_column(e),
+        "agent": e["agent"],
+        "title": e["title"],
+        "cwd": e["cwd"],
+    }
+
+
+def rows_document(rows, machines, error=None, ts=None):
+    """A switchboard-rows/1 document. rows are json_row()s, already in sort_key order."""
+    return {"schema": SCHEMA, "ts": ts, "version": VERSION, "error": error, "machines": machines, "rows": rows}
+
+
+def write_json_line(out, doc):
+    """One document on one line of UTF-8, flushed. A string from a snapshot that is not valid
+    Unicode (a lone surrogate) goes out as "?", so every line is valid UTF-8 and valid JSON.
+    False when the reader is gone."""
+    line = json.dumps(doc, ensure_ascii=False, separators=(",", ":")) + "\n"
+    try:
+        out.write(line.encode("utf-8", "replace"))
+        out.flush()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def read_once(machines, wait=None):
+    """One read of this machine and, when it answered, of the saved machines in parallel: a Live
+    that writes nothing (no snapshot cache; recency.json read, never written) and takes nothing
+    as in front of you. wait: as in read_parallel."""
+    live = Live(machines, None, cache=False, recency=Recency(readonly=True), here=False, readonly=True)
+    live.refresh_local()
+    if live.local_at is not None:
+        read_parallel(machines, live.refresh_remote, wait)
+    return live
+
+
+def rows_json(out=None):
+    """--rows --json: one document with this machine and every saved machine, then exit 0. When
+    this machine's herdr does not answer: the document with error set and no rows, and exit 1
+    (the saved machines are not asked, and show as pending)."""
+    out = out or sys.stdout.buffer
+    live = read_once(saved_machines())
+    answered = live.local_at is not None
+    doc = live.document(final=answered)
+    if not answered:
+        doc["rows"] = []
+    doc["ts"] = round(time.time(), 3)
+    write_json_line(out, doc)
+    return 0 if answered else 1
+
+
+def _is_pipe(fd):
+    """True for a pipe or a socket: what a parent program holds the other end of."""
+    try:
+        mode = os.fstat(fd).st_mode
+    except (OSError, TypeError, ValueError):
+        return False
+    return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
+
+
+def _fileno(stream):
+    try:
+        return stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
+def _output_gone(fd):
+    """True when nobody reads `fd` any more: a pipe or a socket whose reading end is closed.
+    poll() says so at once on Linux; where it does not, the next write fails (EPIPE), at the
+    latest with the heartbeat. Never true for a terminal or a file."""
+    if fd is None or not _is_pipe(fd):
+        return False
+    try:
+        poller = select.poll()
+        poller.register(fd, select.POLLOUT)
+        return any(ev & (select.POLLERR | select.POLLHUP | select.POLLNVAL) for _, ev in poller.poll(0))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
+def _quiet_stdout():
+    """The reader of stdout is gone: point it at /dev/null, so the flush at exit does not
+    report a broken pipe."""
+    try:
+        fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(fd, 1)
+        os.close(fd)
+    except OSError:
+        pass
+
+
+def _read_inbox(fd, inbox, lock, closed, kick):
+    """--watch --json's stdin, when it is a pipe. A line {"ack": "<row id>"} says that row was
+    picked (as after a --goto): what finished in its tab counts as seen, as after Enter in the
+    popup. Any other line is ignored. At EOF (the parent closed it, or died) `closed` is set."""
+    buf = b""
+    while True:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            data = b""
+        if not data:
+            closed.set()
+            kick.set()
+            return
+        lines = (buf + data).split(b"\n")
+        buf = lines.pop()
+        if len(buf) > 65536:
+            buf = b""  # no ack is that long
+        for line in lines:
+            try:
+                msg = json.loads(line.decode("utf-8"))
+            except ValueError:  # UnicodeDecodeError included
+                continue
+            if isinstance(msg, dict) and isinstance(msg.get("ack"), str):
+                with lock:
+                    inbox.append(msg["ack"])
+                kick.set()
+
+
+def _stop_watching(signum, frame):
+    """--watch --json ends with status 0 on SIGTERM, SIGINT or SIGHUP, through the finally blocks
+    and the exit cleanup, which ends the reads under way (_end_running_children). A later signal
+    is ignored, so it cannot cut that short."""
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
+    raise SystemExit(0)
+
+
+def watch_json(out=None, stdin_fd=0, stop=None):
+    """--watch --json: a switchboard-rows/1 document per line, until the reader goes away.
+
+    The first line goes out once this machine's read is in (saved machines still being read
+    are pending, or stale with the rows the popup cached for them); then a line only when the
+    document changed (ts aside), and the same document again every HEARTBEAT_EVERY seconds, so
+    a reader can tell a quiet stream from a dead one. The refresh is the popup's (Live): this
+    machine every LOCAL_EVERY seconds, and at once when another machine answered; each saved
+    machine every REMOTE_EVERY seconds in a thread of its own, over the same shared ssh
+    connection; the saved-machine list every MACHINES_EVERY seconds, and again once this
+    machine answers after failing. A failed read of this machine ends nothing: the line keeps
+    the last rows and says why in error.
+
+    It writes nothing the popup keeps (readonly) and takes nothing as in front of you (here
+    False). It loads recency.json at the start and takes what a popup or --goto saves in it
+    later (Recency.adopt_saved), so done matches the popup's. Lines on stdin ({"ack": ...},
+    see _read_inbox) count a row's tab as seen, in this process only.
+
+    It returns 0 when stdout's reader is gone (EPIPE, or a closed pipe), when stdin is a pipe
+    and reaches EOF, or when `stop` is set; SIGTERM, SIGINT and SIGHUP exit 0 (_stop_watching).
+    What its reads started dies with it (run_child's process groups, killed at exit)."""
+    out = out or sys.stdout.buffer
+    stop = stop or threading.Event()
+    kick = threading.Event()
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, _stop_watching)
+    heartbeat = _env_float("SWITCHBOARD_HEARTBEAT", HEARTBEAT_EVERY)
+    list_every = _env_float("SWITCHBOARD_MACHINES_EVERY", MACHINES_EVERY)
+    inbox, inbox_lock = [], threading.Lock()
+    if stdin_fd is not None and _is_pipe(stdin_fd):
+        threading.Thread(target=_read_inbox, args=(stdin_fd, inbox, inbox_lock, stop, kick), daemon=True).start()
+    try:
+        machines, listed = read_saved_machines(), True
+    except Exception:
+        machines, listed = [], False
+    live = Live(machines, None, here=False, readonly=True)
+    loops = {}  # machine id -> (what its loop was started with, the Event that ends that loop)
+
+    def remote_loop(i, m, halt):
+        def current():
+            return not (halt.is_set() or stop.is_set())
+        # No pass may end the thread: a dead thread would freeze that machine's rows.
+        while current():
+            try:
+                live.refresh_remote(i, m, current=current)
+            except Exception:
+                pass
+            kick.set()
+            halt.wait(REMOTE_EVERY)
+
+    def follow(ms):
+        """Read the saved machines in `ms`: a loop for each new one or one whose profile or place
+        changed, and none for one that left the list."""
+        live.set_machines(ms)
+        wanted = set()
+        for i, m in enumerate(ms):
+            key = json.dumps([i, m], sort_keys=True, default=str)
+            wanted.add(m["id"])
+            old = loops.get(m["id"])
+            if old and old[0] == key:
+                continue
+            if old:
+                old[1].set()
+            halt = threading.Event()
+            loops[m["id"]] = (key, halt)
+            threading.Thread(target=remote_loop, args=(i, m, halt), daemon=True).start()
+        for gone in [k for k in loops if k not in wanted]:
+            loops.pop(gone)[1].set()
+
+    follow(machines)
+    live.refresh_local()
+    out_fd = _fileno(out)
+    last, sent, gone = None, 0.0, False
+    list_due = time.time() + list_every
+    try:
+        while True:
+            if live.recency.adopt_saved():
+                live.reapply()
+            with inbox_lock:
+                picked, inbox[:] = list(inbox), []
+            for row_id in picked:
+                target = parse_id(row_id)
+                if target:
+                    live.ack(target["machine"], target["tab"])
+            doc = live.document()
+            text = json.dumps(doc, sort_keys=True)  # ts is None here: a change of ts is no change
+            now = time.time()
+            if text != last or now - sent >= heartbeat:
+                doc["ts"] = round(now, 3)
+                if not write_json_line(out, doc):
+                    gone = True
+                    break
+                last, sent = text, now
+            if _output_gone(out_fd):
+                gone = True
+                break
+            due = time.time() + LOCAL_EVERY
+            while not stop.is_set():
+                left = due - time.time()
+                if left <= 0 or kick.wait(min(left, 0.2)):
+                    break
+            kick.clear()
+            if stop.is_set():
+                break
+            failing = live.local_error is not None or live.local_at is None
+            live.refresh_local()
+            back = failing and live.local_error is None and live.local_at is not None
+            if back or not listed or time.time() >= list_due:
+                try:
+                    follow(read_saved_machines())
+                    listed = True
+                except Exception:
+                    pass  # keep the list as it is
+                list_due = time.time() + list_every
+    finally:
+        stop.set()
+        for _key, halt in list(loops.values()):
+            halt.set()
+    if gone and out is getattr(sys.stdout, "buffer", None):
+        _quiet_stdout()
+    return 0
+
+
+def ghostty_front_script(tty):
+    """The AppleScript that focuses the terminal on that tty and brings its Ghostty window and
+    Ghostty to the front. The tty is checked against a closed set: nothing to escape."""
+    if not isinstance(tty, str) or not TTY_PATH.fullmatch(tty):
+        raise ValueError("unexpected characters in the tty")
+    return "\n".join([
+        'tell application "Ghostty"',
+        '  set t to first terminal whose tty is "%s"' % tty,
+        '  focus t',
+        '  activate',
+        'end tell',
+    ])
+
+
+def raise_window(tty):
+    """Bring the Ghostty window of the herdr window on that tty to the front. False when it
+    could not (no osascript, macOS refused the Automation permission, a timeout)."""
+    try:
+        r = subprocess.run([OSASCRIPT, "-e", ghostty_front_script(tty)], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, env=child_env())
+        return r.returncode == 0
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
+def record_pick(machine, tab, entries=None, info=None):
+    """What the popup's Enter records for a picked tab (Recency.ack_tab): the finished work in it
+    counts as seen, so the popup does not show it done afterwards. entries: that machine's rows;
+    without them, that machine is read for them. Nothing else is written."""
+    try:
+        if entries is None:
+            entries = entries_from(snapshot(machine, info=info), machine, "", 0)
+        Recency().ack_tab(machine, tab, entries)
+    except Exception:
+        pass
+
+
+def goto_result(out, ok, method, message):
+    write_json_line(out, {"ok": bool(ok), "method": method, "message": message})
+    return 0 if ok else 1
+
+
+def goto(row_id, out=None, platform=None):
+    """--goto ROW: what Enter on that row does in the popup, for a program that shows the rows
+    outside it, run on the machine of the herdr window (the Mac in front of you). One JSON line
+    {ok, method, message}; 0 when ok, 1 when not. It never prints fzf actions.
+
+    - A row of this machine: `herdr agent focus` (`tab focus` for a terminal) here: "local".
+    - A row of another machine, on macOS with a herdr window in Ghostty whose keys are [jump]'s
+      (ghostty_window, window_keys_match) and the jump on: the popup's jump, typed here into
+      that window (jump), after one read of every machine for the Goto's query (read_once,
+      GOTO_READ_WAIT; a machine that did not answer by then makes the pane take a temporary
+      name instead): "jump". A pane that is no longer on its machine is not typed for.
+    - Otherwise, or when that machine did not answer in time: `herdr agent focus` on that
+      machine (herdr_on), as the popup's Enter does with the jump off: "focus".
+    Either way, when that herdr window was found, its Ghostty window comes to the front. Once it
+    went, the tab is recorded as picked, as Enter does (record_pick); nothing else is written.
+    SWITCHBOARD_NO_JUMP (the tests set it) means no herdr window is looked for."""
+    out = out or sys.stdout.buffer
+    target = parse_id(row_id)
+    if target is None:
+        return goto_result(out, False, "local", tr("goto_bad_row", clean(row_id)[:200]))
+    machine = target["machine"]
+    focus_args = ["agent", "focus", target["pane"]] if target["kind"] == "a" else ["tab", "focus", target["tab"]]
+    if DEMO is not None:
+        labels = {m["id"]: m["label"] for m in saved_machines()}
+        return goto_result(out, True, "focus" if machine else "local", " · ".join(demo_outcome(row_id, labels)))
+    platform = sys.platform if platform is None else platform
+    window = None
+    if platform == "darwin" and not os.environ.get("SWITCHBOARD_NO_JUMP"):
+        try:
+            window = ghostty_window()
+        except Exception:
+            window = None
+    if not machine:
+        try:
+            herdr(focus_args, LOCAL_TIMEOUT)
+            ok = True
+        except Exception:
+            ok = False
+        if window is not None:
+            raise_window(window[1])
+        if ok:
+            record_pick(LOCAL, target["tab"])
+        return goto_result(out, ok, "local", tr("goto_local" if ok else "goto_failed", clean(local_label())))
+    machines = saved_machines()
+    info = next((m for m in machines if m["id"] == machine), None)
+    label = info["label"] if info else machine
+    if window is not None and JUMP_ENABLED and window_keys_match(JUMP_KEYS, window):
+        live = read_once(machines, wait=GOTO_READ_WAIT)
+        with live.lock:
+            rows = live.remote.get(machine)
+            sure = live.local_at is not None and all(live.remote.get(m["id"]) is not None for m in machines)
+        if rows is not None:
+            if not any(e["pane"] == target["pane"] for e in rows):
+                return goto_result(out, False, "jump", tr("goto_gone", label))
+            entries = live.entries()
+            # The machine's id, not its label: this is the machine the ids come from.
+            args = jump_argv(target, machine, entries, sure=sure)
+            raise_window(window[1])
+            rc = jump(args[1], args[2], args[3], args[4], args[5], args[6] == "1", args[7], keys=args[8],
+                      tty=window[1])
+            if rc != 0:
+                return goto_result(out, False, "jump", tr("goto_typing_failed", label))
+            record_pick(machine, target["tab"], entries)
+            return goto_result(out, True, "jump", tr("goto_jumped", label))
+    try:
+        herdr_on(machine, focus_args, REMOTE_TIMEOUT, info=info, need_output=False)
+        ok = True
+    except Exception:
+        ok = False
+    if window is not None:
+        raise_window(window[1])
+    if ok:
+        record_pick(machine, target["tab"], info=info)
+    return goto_result(out, ok, "focus", tr("goto_ready" if ok else "goto_failed", label))
+
+
 # --- dependencies -----------------------------------------------------------------------
 
 def version_text(v):
@@ -4139,14 +4741,23 @@ def main(argv):
             return jump_server(keys=argv[1] if len(argv) > 1 else None)
         if argv[:1] == ["--jump"] and len(argv) == 9:
             return jump(argv[1], argv[2], argv[3], argv[4], argv[5], argv[6] == "1", argv[7], keys=argv[8])
+        # The modes another program runs, outside herdr: they read the popup's config and state.
+        if len(argv) == 2 and set(argv) in ({"--rows", "--json"}, {"--watch", "--json"}):
+            if not demo:
+                use_plugin_dirs()
+            return rows_json() if "--rows" in argv else watch_json()
+        if argv[:1] == ["--goto"] and len(argv) == 2:
+            if not demo:
+                use_plugin_dirs()
+            return goto(argv[1])
+        if argv[:1] in (["--watch"], ["--goto"], ["--json"]):
+            sys.stderr.write(tr("usage", config_path()))
+            return 2
         if argv[:1] == ["--rows"]:
             try:
                 entries, machines, down = collect(with_remote=True)
             except Exception as exc:  # the local herdr did not answer with a snapshot
-                if isinstance(exc, subprocess.TimeoutExpired):
-                    sys.stderr.write(tr("rows_timeout", "%g" % LOCAL_TIMEOUT, config_path()) + "\n")
-                else:
-                    sys.stderr.write(tr("rows_failed", clean(str(exc))) + "\n")
+                sys.stderr.write(local_failure(exc) + "\n")
                 return 1
             sys.stdout.write(render(entries, machines, down=down))
             return 0
