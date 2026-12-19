@@ -6753,6 +6753,34 @@ for args66 in (["--watch"], ["--goto"], ["--json"], ["--goto", "a", "b"], ["--wa
                        stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
     check("usage-for %s" % " ".join(args66), r.returncode == 2 and r.stdout == "" and "--watch --json" in r.stderr,
           (r.returncode, r.stdout[:100], r.stderr[:100]))
+# --preview run by another program: the popup's config (here its language), and a line count
+# that is not a number is the default, never a traceback.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    home66p = os.path.join(d, "home")
+    cfg66p = os.path.join(home66p, ".config", "herdr", "plugins", "config", "trustxai.switchboard")
+    os.makedirs(cfg66p)
+    with open(os.path.join(cfg66p, "config.toml"), "w") as f:
+        f.write('lang = "es"\n')
+    executable(os.path.join(d, "herdr"), '#!/bin/sh\necho "no such pane" >&2\nexit 1\n')
+    env66p = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "XDG_CONFIG", "XDG_STATE",
+                                                                         "SWITCHBOARD_", "FZF_"))}
+    env66p.update(HOME=home66p, HERDR_BIN_PATH=os.path.join(d, "herdr"))
+    r = subprocess.run([sys.executable, str(TOOL), "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, env=env66p, timeout=30)
+    check("preview-reads-the-popups-config", r.returncode == 0 and r.stdout.startswith("no se pudo leer la pane"),
+          (r.returncode, r.stdout[:120], r.stderr[-200:]))
+    run66p = os.path.join(d, "run")
+    os.mkdir(run66p, 0o700)
+    r = subprocess.run([sys.executable, str(TOOL), "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, universal_newlines=True, timeout=30,
+                       env=dict(env66p, SWITCHBOARD_RUN_DIR=run66p))
+    check("preview-in-the-popup-keeps-its-directories", r.stdout.startswith("could not read the pane"), r.stdout[:120])
+for lines66 in ("", "abc", "0", "-3"):
+    r = subprocess.run([sys.executable, str(TOOL), "--demo", "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
+                       env=dict(os.environ, FZF_PREVIEW_LINES=lines66))
+    check("preview-lines %r" % lines66, r.returncode == 0 and r.stdout.strip() != "" and "Traceback" not in r.stderr,
+          (r.returncode, r.stderr[-200:]))
 # Lone surrogates from a snapshot cannot break a line: valid UTF-8, valid JSON.
 buf66 = _io.BytesIO()
 sb.write_json_line(buf66, {"x": "a\ud800b"})

@@ -267,7 +267,9 @@ under `[jump]`; the server then never connects back to your Mac for it.
 ## The rows in another program
 
 Another program, such as a floating window that stays on screen while you work elsewhere, can
-show the popup's rows and send you to one, without fzf:
+show the popup's rows and send you to one, without fzf.
+[Switchlamp](https://github.com/trustxai/herdr-switchlamp) is such a program: a floating macOS window with
+these rows, built on the commands below.
 
 ```sh
 python3 bin/switchboard --rows --json            # the rows once, as one JSON document
