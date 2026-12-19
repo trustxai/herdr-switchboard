@@ -7014,6 +7014,33 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     check("sdone-watch-writes-nothing", rc68 == 0 and tree_of(state68) == before68,
           (rc68, sorted(set(tree_of(state68)) ^ set(before68))))
 
+# Plain --rows takes this machine's focused tab as in front of you, as the popup does, but nobody may be
+# looking at it (run over ssh, say): a done of the server's there gets no evidence. It stays done, and
+# recency.json, which the popup and the JSON modes read later, holds none for it.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    state68r = os.path.join(d, "state")
+    write_json(os.path.join(d, "machines.json"), [])
+    s68r = snap([pane("w1:p1")], [ag17("w1:p1", "done", 5, "w1:t1", 5)])
+    s68r["focused_tab_id"] = "w1:t1"
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": s68r}})
+    env = env62(d, HERDR_PLUGIN_STATE_DIR=state68r)
+    rt = subprocess.run([sys.executable, str(TOOL), "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, universal_newlines=True, env=env, timeout=30)
+    line68r = next((x for x in rt.stdout.splitlines() if x.startswith("|a|w1:p1|")), "")
+    try:
+        rec68r = json.load(open(os.path.join(state68r, "recency.json")))["machines"][""]["w1:p1"]
+    except (OSError, ValueError, KeyError) as exc:
+        rec68r = repr(exc)
+    check("sdone-plain-rows-records-no-evidence", rt.returncode == 0 and "done" in line68r
+          and isinstance(rec68r, list) and len(rec68r) == 5, (line68r, rec68r))
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=env, timeout=30)
+    try:
+        after68r = json.loads(r.stdout.decode("utf-8"))
+    except ValueError:
+        after68r = None
+    check("sdone-plain-rows-then-json-still-done", status68(after68r) == {"w1:p1": "done"}, status68(after68r))
+
 # The end of the suite gets a limit too: a thread or a child left behind could hold the exit.
 block("end of the suite")
 if FAILS:

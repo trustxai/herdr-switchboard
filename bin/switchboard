@@ -1620,12 +1620,16 @@ class Recency:
                 e["status"] = "done" if raw == "idle" and unseen and self.completed(e) else raw
         return entries
 
-    def observe(self, machine, entries, now=None, focus=None, here=False):
+    def observe(self, machine, entries, now=None, focus=None, here=False, shown=None):
         """Record a FRESH snapshot of that machine (never one from the cache). True when
         something changed.
 
         focus: the focused tab of that snapshot. here: it is the machine the popup runs on,
-        so that tab is the one in front of you."""
+        so that tab is the one in front of you. shown (default: here): that tab is on screen
+        now, under the popup, which also makes it positive evidence for a done of the server's
+        there (saw). Plain --rows takes the focused tab as in front of you but passes False:
+        nobody may be looking at that machine, so it records no evidence."""
+        shown = here if shown is None else shown
         with self.lock:
             # The first read of each machine brings everything that happened while closed. With
             # no time from its hook, such a change gets `floor`, the last moment a popup was
@@ -1668,7 +1672,7 @@ class Recency:
                     sdone = seq
                 if here and focus and e["tab"] == focus:
                     ack = seq  # it is in front of you
-                    sure = True
+                    sure = shown  # evidence only when it is on screen: under the popup
                 elif hooked:
                     if self.drawn(e) >= seq:
                         ack = seq  # a window you open the popup from drew it after it finished
@@ -1915,7 +1919,9 @@ def collect(with_remote):
     recency = Recency()
     snap = snapshot()
     entries = entries_from(snap, LOCAL, local_label(), 0)
-    recency.observe(LOCAL, entries, focus=focused_tab(snap), here=True)
+    # Its focused tab counts as in front of you, as in the popup, but nothing is on screen: a done
+    # of the server's there gets no evidence (Recency.observe's shown) and stays done.
+    recency.observe(LOCAL, entries, focus=focused_tab(snap), here=True, shown=False)
     results, focus, down = {}, {}, []
 
     def fetch(i, m):
