@@ -1432,6 +1432,17 @@ def pick_expired(when, now):
     return not (now - PICKS_KEEP <= when <= now + 60)
 
 
+def _evidence(k):
+    """The seq up to which a record of Recency.seen has positive evidence that you saw that
+    agent's work: -1 when it has none, as a record from before that field (5 fields) says."""
+    return k[5] if len(k) > 5 else -1
+
+
+def _set_evidence(k, seq):
+    """Record positive evidence up to seq in that record, adding the field when it has none."""
+    k[5:] = [seq]
+
+
 class Recency:
     """Which agent changed last, across machines: what orders the rows inside a status.
 
@@ -1486,6 +1497,17 @@ class Recency:
     the popup there is not enough: its focus has to leave that tab, or you pick the row). The
     first time a machine is seen
     everything counts as seen.
+
+    A done the server reports itself (agent_status done) is not taken as it comes either:
+    the server keeps work done until a focus through its API, and a herdr window that
+    attaches again starts with everything finished counted as seen in its panel while the
+    server still says done. So a server's done shows as idle once this record has positive
+    evidence that you saw that work after it finished (saw): the popup opened on its tab, a
+    window the popup was opened from drew it at its seq or later, or its tab was picked at its
+    seq (Enter, --goto's picks, a {"ack": ...} on --watch --json's stdin). Never from the
+    first read of a machine, nor from the guesses from the focus above: with no evidence the
+    server's done stands. The evidence is the sixth field of a record (_evidence), absent in a
+    record from before it, which is no evidence.
     """
 
     def __init__(self, persist=True, now=None, readonly=False):
@@ -1494,9 +1516,10 @@ class Recency:
         # JSON modes use it: a reader that runs beside the popup must not change its record.
         self.readonly = readonly
         self.saved_key = None   # (mtime, size, inode) of the file adopt_saved() last read
-        self.saved_acks = {}    # machine -> {pane: (seq, seen up to seq)} from that read
+        self.saved_acks = {}    # machine -> {pane: (seq, seen up to seq, evidence)} from that read
         self.opened = now or time.time()
-        # machine -> {pane: [seq, time seen, rank, seen up to seq, seq the server said done]}
+        # machine -> {pane: [seq, time seen, rank, seen up to seq, seq the server said done, and,
+        # only once there is some, seen up to seq by positive evidence (_evidence)]}
         self.seen = {}
         self.focus = {}      # machine -> its focused tab at the last read
         self.fresh = set()   # machines already read since this popup opened
@@ -1514,10 +1537,11 @@ class Recency:
                 with open(self.path) as f:
                     d = json.load(f)
                 # An entry from before the seen-count existed (3 fields) counts as seen:
-                # otherwise everything finished would turn done at once.
+                # otherwise everything finished would turn done at once. One from before the
+                # evidence (5 fields) has none, and keeps its 5 fields.
                 self.seen = {str(m): {str(p): [int(v[0]), float(v[1]), int(v[2]),
                                                int(v[3]) if len(v) > 3 else int(v[0]),
-                                               int(v[4]) if len(v) > 4 else -1]
+                                               int(v[4]) if len(v) > 4 else -1] + [int(x) for x in v[5:6]]
                                       for p, v in panes.items()}
                              for m, panes in d["machines"].items()}
                 self.focus = {str(m): str(tab) for m, tab in (d.get("focus") or {}).items()}
@@ -1567,9 +1591,18 @@ class Recency:
         return (e.get("server_status", e["status"]) in ("idle", "done")
                 and e.get("completion") is not None and e["completion"] == e["seq"])
 
+    def saw(self, e, known):
+        """Positive evidence that you saw that agent at its current seq (known: its record, or
+        None): a window the popup was opened from drew it at that seq or later, or the record
+        holds evidence for that seq (the popup opened on its tab, its tab was picked). Never the
+        first read of a machine, nor a guess from the focus: that only ever sets known[3]."""
+        return self.drawn(e) >= e["seq"] or (bool(known) and known[0] == e["seq"]
+                                              and _evidence(known) >= e["seq"])
+
     def apply(self, entries):
         """Give each agent its recorded time and rank (0 when none), and raise it to done
-        when it finished a piece of work you have not seen yet."""
+        when it finished a piece of work you have not seen yet. A done the server reports shows
+        as idle once you are known to have seen it (saw); until then it stays done."""
         for e in entries:
             if e["kind"] == "a":
                 known = self.seen.get(e["machine"], {}).get(e["pane"])
@@ -1580,6 +1613,9 @@ class Recency:
                     # It assumes the machines' clocks agree, as NTP keeps them.
                     e["stamp"], e["rank"] = e["changed"], 0
                 raw = e.get("server_status", e["status"])
+                if raw == "done":
+                    e["status"] = "idle" if self.saw(e, known) else "done"
+                    continue
                 unseen = bool(known) and known[0] == e["seq"] and max(known[3], self.drawn(e)) < e["seq"]
                 e["status"] = "done" if raw == "idle" and unseen and self.completed(e) else raw
         return entries
@@ -1624,13 +1660,19 @@ class Recency:
                 moved = k is None or k[0] != seq
                 ack = seq if baseline else (k[3] if k else -1)
                 sdone = k[4] if k and not moved else -1
+                # Positive evidence for this seq (saw): kept while the seq stays, and recorded
+                # only below, by what counts as it, for a done of the server's, which it clears.
+                evid = _evidence(k) if k and not moved else -1
+                sure = False
                 if raw == "done":
                     sdone = seq
                 if here and focus and e["tab"] == focus:
                     ack = seq  # it is in front of you
+                    sure = True
                 elif hooked:
                     if self.drawn(e) >= seq:
                         ack = seq  # a window you open the popup from drew it after it finished
+                        sure = True
                 elif raw == "idle" and ack < seq and self.completed(e):
                     if sdone == seq:
                         ack = seq  # the server had it done and turned it idle: you went there
@@ -1647,13 +1689,18 @@ class Recency:
                 elif pick is not None:
                     if pick[0] >= seq:
                         ack = seq  # picked with --goto once this was there (apply_pick)
+                        sure = True
                     if pick[0] <= seq:
                         del picked[e["pane"]]  # used, or for older work
+                if sure and raw == "done":
+                    evid = seq
                 if moved:
                     changed.append(e)
-                    known[e["pane"]] = [seq, stamp, 0, ack, sdone]
+                    known[e["pane"]] = [seq, stamp, 0, ack, sdone] + ([evid] if evid >= 0 else [])
                 else:
                     k[3], k[4] = ack, sdone
+                    if evid != _evidence(k):
+                        _set_evidence(k, evid)
             for rank, e in enumerate(sorted(changed, key=lambda e: -e["seq"])):
                 known[e["pane"]][2] = rank
             alive = set(e["pane"] for e in agents)
@@ -1677,7 +1724,8 @@ class Recency:
         return dirty
 
     def ack_tab(self, machine, tab, entries, now=None):
-        """A row of that tab was picked: whatever finished there counts as seen."""
+        """A row of that tab was picked: whatever finished there counts as seen, a done of the
+        server's too (positive evidence, at the seq the row shows)."""
         with self.lock:
             known = self.seen.get(machine, {})
             dirty = False
@@ -1686,6 +1734,10 @@ class Recency:
                     k = known.get(e["pane"])
                     if k and k[3] < k[0]:
                         k[3] = k[0]
+                        dirty = True
+                    if (k and e.get("server_status", e["status"]) == "done" and e["seq"] == k[0]
+                            and _evidence(k) < k[0]):
+                        _set_evidence(k, k[0])
                         dirty = True
             # Picking a row moves that machine's focus to its tab: record it as the last focus
             # seen, so the next read does not take the popup's own move for someone leaving
@@ -1715,6 +1767,10 @@ class Recency:
                     if k[0] == seq and k[3] < seq:
                         k[3] = seq
                         dirty = True
+                    # The server had that very work done (k[4]): the pick is evidence you saw it.
+                    if k[0] == seq and k[4] == seq and _evidence(k) < seq:
+                        _set_evidence(k, seq)
+                        dirty = True
                 elif self.picked.get(machine, {}).get(pane, [-1])[0] < seq:
                     self.picked.setdefault(machine, {})[pane] = [seq, at if at is not None else now]
                     dirty = True
@@ -1740,7 +1796,8 @@ class Recency:
         """For a reader that never writes (readonly, --watch --json): take from the file what a
         popup, or --goto, recorded since the last look. Only two things: the windows the popup
         was opened from (what they drew counts as seen), and the finished work it counted as
-        seen, for an agent this reader knows at the same state_change_seq (a mark only rises).
+        seen (and the positive evidence it holds, which clears a done of the server's), for an
+        agent this reader knows at the same state_change_seq (a mark only rises).
         The order, the focus and everything else stay this reader's own. The file is read again
         only when it changed; its marks are applied on every call, so a seq this reader observes
         after the popup does still finds them. True when a mark or the windows changed."""
@@ -1756,7 +1813,8 @@ class Recency:
             try:
                 with open(self.path) as f:
                     d = json.load(f)
-                acks = {str(m): {str(p): (int(v[0]), int(v[3]) if len(v) > 3 else int(v[0]))
+                acks = {str(m): {str(p): (int(v[0]), int(v[3]) if len(v) > 3 else int(v[0]),
+                                          int(v[5]) if len(v) > 5 else -1)
                                  for p, v in panes.items()}
                         for m, panes in d["machines"].items()}
                 windows = {s: float(t) for s, t in (d.get("windows") or {}).items() if _size(s) == s}
@@ -1781,10 +1839,13 @@ class Recency:
         with self.lock:
             for machine, panes in self.saved_acks.items():
                 known = self.seen.get(machine, {})
-                for pane, (seq, ack) in panes.items():
+                for pane, (seq, ack, evid) in panes.items():
                     k = known.get(pane)
                     if k and k[0] == seq and k[3] < ack <= seq:
                         k[3] = ack
+                        changed = True
+                    if k and k[0] == seq and _evidence(k) < evid <= seq:
+                        _set_evidence(k, evid)
                         changed = True
         return changed
 
@@ -4175,7 +4236,7 @@ def json_row(e):
     return {
         "id": make_id(e["machine"], e["kind"], e["pane"], e["tab"]),
         "kind": "agent" if e["kind"] == "a" else "terminal",
-        "status": e["status"],  # done is Switchboard's (Recency.apply); shell for a terminal
+        "status": e["status"],  # done is Switchboard's (Recency.apply), a server's too; shell for a terminal
         "machine_id": e["machine"],
         "machine": e["machine_label"],
         "workspace": e["ws_label"],
@@ -4225,11 +4286,14 @@ def read_here():
 def rows_json(out=None):
     """--rows --json: one document with this machine and every saved machine, then exit 0. When
     this machine's herdr does not answer: the document with error set and no rows, and exit 1
-    (the saved machines it could still list are not asked, and show as pending)."""
+    (the saved machines it could still list are not asked, and show as pending). What --goto
+    picked and no popup took in yet counts, as in --watch --json (the picks file is only read)."""
     out = out or sys.stdout.buffer
     machines, live = read_here()
     if live.local_at is not None:
         read_parallel(machines, live.refresh_remote)
+        if live.take_picks():
+            live.reapply()
     answered = live.local_at is not None
     doc = live.document(final=answered)
     if not answered:
