@@ -144,7 +144,7 @@ is `done` here when its agent finished a piece of work and none of the evidence 
 {
   "schema": "switchboard-rows/1",
   "ts": 1797567615.2,
-  "version": "0.2.1",
+  "version": "0.3.0",
   "error": null,
   "machines": [
     {"id": "", "label": "laptop", "state": "ok", "age": null},

@@ -7,6 +7,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-19
+
 ### Added
 
 - The rows for other programs, such as a floating window or a status bar. `switchboard --rows
@@ -158,7 +160,8 @@ First public release.
 - README images made from `--demo`, and `docs/render.sh`, which regenerates them.
 - Apache License 2.0, security policy, contributing guide and CI on Linux and macOS.
 
-[Unreleased]: https://github.com/trustxai/herdr-switchboard/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/trustxai/herdr-switchboard/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/trustxai/herdr-switchboard/releases/tag/v0.3.0
 [0.2.1]: https://github.com/trustxai/herdr-switchboard/releases/tag/v0.2.1
 [0.2.0]: https://github.com/trustxai/herdr-switchboard/releases/tag/v0.2.0
 [0.1.0]: https://github.com/trustxai/herdr-switchboard/releases/tag/v0.1.0
