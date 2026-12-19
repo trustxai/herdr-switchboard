@@ -27,6 +27,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Outside herdr, these three commands read the popup's config and state from herdr's directories
   for the plugin, so their labels, keys and `done` are the popup's.
 
+### Fixed
+
+- A `done` that herdr's server reports no longer stays `done` after you saw that work. herdr keeps
+  finished work done on the server until something focuses it through its API, and a herdr window
+  that attaches again counts it as seen in its own panel, so the popup could show `done` rows that
+  herdr's panel did not. Such a row now shows idle once Switchboard knows you saw that work after
+  it finished: a window the popup was opened from drew it, the popup opened on its tab, or its tab
+  was picked (Enter, `--goto`, or `{"ack": "<row id>"}` on the standard input of
+  `--watch --json`). Nothing weaker counts: not the first read of a machine, and not where its
+  focus is or has been. The same holds in `--rows --json` and `--watch --json`, and
+  `--rows --json` now also reads what `--goto` picked. `recency.json` keeps that evidence in one
+  more field per agent; a file from before it loads as it is, with no evidence.
+
 ## [0.2.1] - 2026-11-17
 
 ### Fixed

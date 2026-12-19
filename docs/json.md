@@ -82,14 +82,16 @@ and keeps running.
 
 **Nothing counts as in front of you.** The popup counts what is in this machine's focused tab as
 seen, because you just opened it from there. The stream cannot know whether anyone is looking, so
-there a piece of work stays `done` until one of these happens:
+there a piece of work stays `done` until something else shows it was seen (see
+[What `done` means](#what-done-means)):
 
 - the window drew it: the plugin's hook noted it, for a window the popup has been opened from;
-- herdr turned it from `done` to idle;
-- on a machine without the plugin, that machine's focus left the tab it finished in;
 - a popup counted it as seen (the stream reads that from `recency.json` when it changes);
 - `--goto` picked its row (the stream reads the picks file when it changes);
-- the reader says it was picked, as below.
+- the reader says it was picked, as below;
+- on a machine without the plugin, and only for a `done` of Switchboard's (never for one herdr's
+  server reports): herdr turned it from `done` to idle, or that machine's focus left the tab it
+  finished in.
 
 **Saying a row was picked.** `--goto` already records the pick, and the stream reads it within a
 second. A reader that wants it at once can also write one line to the stream's standard input:
@@ -98,8 +100,43 @@ second. A reader that wants it at once can also write one line to the stream's s
 {"ack": "<row id>"}
 ```
 
-What finished in that row's tab then counts as seen in this stream, as after Enter in the popup.
-It is not written anywhere. Other lines are ignored.
+What finished in that row's tab then counts as seen in this stream, as after Enter in the popup,
+a `done` that herdr's server still reports included. It counts only the work the row's agents are
+at now: a piece of work that finishes after the ack is `done` again. It is not written anywhere.
+Other lines are ignored.
+
+## What `done` means
+
+A row is `done` when its agent finished a piece of work you have not seen yet. Switchboard decides
+it; it does not pass herdr's status through. Work counts as seen once there is positive evidence
+that you saw it after it finished:
+
+- a window the popup has been opened from drew it: the plugin's hook on that machine noted it;
+- the popup was opened on its tab (the popup only: `--rows --json` and `--watch --json` take no tab
+  as in front of you);
+- its tab was picked: Enter in the popup, `--goto` (its line in the picks file, which
+  `--rows --json` and `--watch --json` read too), or a line `{"ack": "<row id>"}` on the standard
+  input of `--watch --json`.
+
+Each piece of evidence is for the work the row showed then: when the same agent finishes again,
+that new piece of work is `done` until there is evidence for it.
+
+**When herdr's server says `done`.** herdr keeps a piece of work done on the server until
+something focuses it through herdr's API, and a herdr window that attaches again counts everything
+already finished as seen in its own panel while the server still says done. So such a row shows
+`idle` once Switchboard has the evidence above, and stays `done` until then. Nothing weaker counts
+for it: not the first time Switchboard reads a machine, and not where that machine's focus is or
+has been.
+
+**When herdr's server says idle.** herdr counts as seen whatever finishes in a machine's active
+tab, even while you look at another machine, so its idle does not say you saw the work. Such a row
+is `done` here when its agent finished a piece of work and none of the evidence above came, except:
+
+- it is the first time Switchboard reads that machine: everything finished by then counts as seen;
+- on a machine where the plugin's hook has noted nothing (it is not installed there, or nothing was
+  drawn since its herdr server started), Switchboard guesses from that machine's focus: herdr
+  turned the row from `done` to idle, that machine's focus left the tab it finished in, or it
+  finished outside that machine's active tab.
 
 ## The document
 
@@ -162,7 +199,7 @@ Each row has:
 | --- | --- |
 | `id` | the row's id, the one `switchboard --rows` prints before the tab; pass it to `--goto`, and do not parse it |
 | `kind` | `agent` or `terminal` |
-| `status` | for an agent `blocked`, `done`, `working`, `idle` or `unknown`, where `done` is Switchboard's (finished and not seen yet); `shell` for a terminal |
+| `status` | for an agent `blocked`, `done`, `working`, `idle` or `unknown`, where `done` is Switchboard's (finished and not seen yet, see [What `done` means](#what-done-means)); `shell` for a terminal |
 | `machine_id` | the machine's `id` (`""` for this machine) |
 | `machine` | the machine's label |
 | `workspace` | the workspace's name |
