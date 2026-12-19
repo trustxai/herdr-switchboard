@@ -28,6 +28,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `recency.json`.
 - Outside herdr, these three commands read the popup's config and state from herdr's directories
   for the plugin, so their labels, keys and `done` are the popup's.
+- `switchboard --preview <row id>`, the popup's preview command, is documented for such a program
+  in [docs/json.md](docs/json.md): the last lines of a row's pane with their colors, as text to
+  show.
 
 ### Fixed
 

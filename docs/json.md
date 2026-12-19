@@ -8,6 +8,7 @@ bar, and take a click back as if it were Enter in the popup. Three commands do i
 | `switchboard --rows --json` | prints the rows once, as one JSON document |
 | `switchboard --watch --json` | prints a document per line, each time the rows change, until stopped |
 | `switchboard --goto <row id>` | goes to that row, as Enter does, and prints the result as one JSON line |
+| `switchboard --preview <row id>` | prints the last lines of that row's pane, with their colors, as text to show |
 
 The program reads, sorts and labels nothing itself: Switchboard reads every machine, decides what
 is `done`, sorts the rows, and moves the herdr window. The reader draws the rows in the order they
@@ -260,3 +261,22 @@ It prints one line and exits 0 when it worked, 1 when it did not:
 
 `message` is meant for people, in the configured language. An id that is not a row gives
 `{"ok": false, "method": "local", ...}`.
+
+## `--preview <row id>`
+
+Prints the last lines of that row's pane, as the popup's preview shows them: text with its SGR
+color codes, for a program to show, never to parse. It is the popup's own preview command, so a
+program shows the same lines.
+
+- `FZF_PREVIEW_LINES` in its environment says how many lines are wanted (40 when unset). It reads
+  twice that many from the pane, drops Claude Code's input box and status line from the end, and
+  prints the rest, so it can print more lines than asked: show the end of the text.
+- It always exits 0. When the pane cannot be read, it prints one line that says so, in the
+  configured language, and a row id that is not a row prints nothing.
+- A row of another machine is read on that machine, as in the popup, which takes up to a few
+  seconds. Give it a time limit of your own.
+- Unlike the three commands above, it does not take the popup's directories from herdr's layout
+  outside herdr: it reads `config.toml` from `HERDR_PLUGIN_CONFIG_DIR`, else
+  `$XDG_CONFIG_HOME/herdr-switchboard`. The config only changes its language and how it reaches other
+  machines.
+- `--demo --preview <id>` previews a fixture row.
