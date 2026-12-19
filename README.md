@@ -124,7 +124,11 @@ when a window starts showing another machine. Only the windows you have opened t
 count, so a Mac's own screen that nobody looks at does not mark anything seen.
 
 Finished work counts as seen when one of those windows drew it after it finished, when you open
-the popup on its tab, or when you pick it with Enter. Each machine's popup keeps its own record.
+the popup on its tab, or when you pick it with Enter. A `done` that herdr's server still reports
+clears only on that kind of positive evidence (a window drew it, you opened the popup on its tab
+or picked it with Enter or `--goto`, or a program acked its row on the standard input of
+`--watch --json`), never from the first read of a machine or a guess from its focus. Each
+machine's popup keeps its own record.
 It can still differ from herdr's panel:
 
 - herdr counts a window only while its terminal is in front. Switchboard cannot tell, so what

@@ -6762,6 +6762,285 @@ sb.ssh_mux()
 check("ssh-sockets-under-the-test-root", sb._SSH_DIR and sb._SSH_DIR[0]
       and sb._SSH_DIR[0] == os.path.join(_run_root, "switchboard"), sb._SSH_DIR)
 
+# 68. A done the server reports stands until you are known to have seen that work.
+block("68. a server's done clears on positive evidence, never on a guess")
+# The first read of a machine is no evidence: a done of the server's stays done (A), while the
+# same read counts the server's idle as seen (B). On this machine too, with its focus elsewhere.
+rd = sb.Recency(persist=False, now=100.0)
+e = ents17("m1", 1, ag17("A", "done", 5, T1, 5), ag17("B", "idle", 6, T1, 6))
+rd.observe("m1", e, now=100.0, focus=T1)
+check("sdone-first-read-is-no-evidence", st(e) == {"A": "done", "B": "idle"}, st(e))
+check("sdone-first-read-sets-no-evidence", rd.seen["m1"]["A"][3] == 5 and sb._evidence(rd.seen["m1"]["A"]) == -1,
+      rd.seen)
+rl = sb.Recency(persist=False, now=100.0)
+e = ents17("", 0, ag17("L", "done", 5, T1, 5))
+rl.observe("", e, now=100.0, focus=T2, here=True)
+check("sdone-first-read-here-other-tab", st(e) == {"L": "done"}, st(e))
+# The popup open on its tab: it is in front of you. A reader in the background sees no tab so.
+e = ents17("", 0, ag17("L", "done", 5, T1, 5))
+rl.observe("", e, now=101.0, focus=T1, here=True)
+check("sdone-popup-on-its-tab", st(e) == {"L": "idle"}, st(e))
+rq = sb.Recency(persist=False, now=100.0)
+e = ents17("", 0, ag17("L", "done", 5, T1, 5))
+rq.observe("", e, now=100.0, focus=T1)
+check("sdone-no-tab-in-front-of-a-reader", st(e) == {"L": "done"}, st(e))
+# The guesses from the focus never clear it: B finished outside the active tab, and the focus then
+# left the tab A finished in. The same reads with the server's idle are taken as seen.
+for raw68, want68 in (("done", "done"), ("idle", "idle")):
+    rg = sb.Recency(persist=False, now=100.0)
+    rg.observe("m1", ents17("m1", 1, ag17("A", "working", 5, T1), ag17("B", "working", 6, T2)), now=100.0, focus=T1)
+    e = ents17("m1", 1, ag17("A", raw68, 7, T1, 7), ag17("B", raw68, 8, T2, 8))
+    rg.observe("m1", e, now=101.0, focus=T1)
+    check("sdone-finished-outside-the-active-tab-%s" % raw68, st(e)["B"] == want68, st(e))
+    e = ents17("m1", 1, ag17("A", raw68, 7, T1, 7), ag17("B", raw68, 8, T2, 8))
+    rg.observe("m1", e, now=102.0, focus=T2)
+    check("sdone-focus-left-the-tab-%s" % raw68, st(e)["A"] == want68, st(e))
+# Enter on its tab (ack_tab) is evidence for the work that tab shows, and only for that work.
+ra = sb.Recency(persist=False, now=100.0)
+ra.observe("m1", ents17("m1", 1, ag17("A", "working", 5, T1), ag17("C", "done", 4, T2, 4)), now=100.0, focus=T2)
+e = ents17("m1", 1, ag17("A", "done", 7, T1, 7), ag17("C", "done", 4, T2, 4))
+ra.observe("m1", e, now=101.0, focus=T2)
+check("sdone-before-enter", st(e) == {"A": "done", "C": "done"}, st(e))
+check("sdone-enter-other-tab", ra.ack_tab("m1", T2, e) is True and st(ra.apply(e)) == {"A": "done", "C": "idle"}, st(e))
+check("sdone-enter-other-machine", ra.ack_tab("", T1, e) is False and st(ra.apply(e))["A"] == "done", st(e))
+check("sdone-enter-marks-seen", ra.ack_tab("m1", T1, e) is True and st(ra.apply(e)) == {"A": "idle", "C": "idle"}, st(e))
+check("sdone-enter-twice-no-change", ra.ack_tab("m1", T1, e) is False)
+e = ents17("m1", 1, ag17("A", "done", 7, T1, 7), ag17("C", "done", 4, T2, 4))
+ra.observe("m1", e, now=102.0, focus=T1)
+check("sdone-enter-lasts", st(e) == {"A": "idle", "C": "idle"}, st(e))
+# A newer piece of work: the evidence, and a pick, for the older one do not count it as seen.
+ra.observe("m1", ents17("m1", 1, ag17("A", "working", 8, T1), ag17("C", "done", 4, T2, 4)), now=103.0, focus=T1)
+e = ents17("m1", 1, ag17("A", "done", 9, T1, 9), ag17("C", "done", 4, T2, 4))
+ra.observe("m1", e, now=104.0, focus=T1)
+check("sdone-older-enter-no", st(e)["A"] == "done", st(e))
+check("sdone-older-pick-no", ra.apply_pick("m1", T1, {"A": 7}) is False and st(ra.apply(e))["A"] == "done", st(e))
+# Enter on a row that still shows the older work (a machine shown from the popup's saved copy).
+ra.ack_tab("m1", T1, ents17("m1", 1, ag17("A", "done", 7, T1, 7)))
+check("sdone-enter-on-an-older-row-no", st(ra.apply(e))["A"] == "done", st(e))
+check("sdone-pick-marks-seen", ra.apply_pick("m1", T1, {"A": 9}) is True and st(ra.apply(e))["A"] == "idle", st(e))
+# Picked (--goto) at a seq this record has not read yet: it counts once that read comes.
+rp = sb.Recency(persist=False, now=100.0)
+rp.observe("m1", ents17("m1", 1, ag17("A", "working", 5, T1)), now=100.0, focus=T2)
+rp.apply_pick("m1", T1, {"A": 7}, now=100.5)
+e = ents17("m1", 1, ag17("A", "done", 7, T1, 7))
+rp.observe("m1", e, now=101.0, focus=T2)
+check("sdone-pick-before-the-read", st(e) == {"A": "idle"} and rp.picked == {}, (st(e), rp.picked))
+# Evidence is kept only for a done of the server's, the one it clears: what is in front of you, an
+# Enter and a pick on work the server already counts as seen leave those records as they were.
+rr = sb.Recency(persist=False, now=100.0)
+rr.observe("", ents17("", 0, ag17("L", "working", 1, T1), ag17("N", "working", 1, T2)), now=100.0, focus=T1, here=True)
+e = ents17("", 0, ag17("L", "idle", 2, T1, 2), ag17("N", "idle", 3, T2, 3))
+rr.observe("", e, now=101.0, focus=T1, here=True)
+rr.ack_tab("", T2, e)
+rr.apply_pick("", T2, {"N": 3})
+check("sdone-evidence-only-for-a-server-done", st(e) == {"L": "idle", "N": "idle"}
+      and all(len(v) == 5 for v in rr.seen[""].values()), rr.seen)
+# Drawn by a window the popup was opened from, at its seq: seen. Drawn before it finished, or only
+# by another screen: not. The mark is kept, so a window size that later drops out still counts.
+rw = sb.Recency(persist=False, now=100.0)
+rw.saw_window(W, now=100.0)
+rw.observe("m1", ents17("m1", 1, drawn17("A", "working", 5, T1, None, "5 239x63"), drawn17("B", "working", 5, T1),
+                        drawn17("C", "working", 5, T1)), now=100.0, focus=T2)
+e = ents17("m1", 1, drawn17("A", "done", 7, T1, 7, "7 239x63"), drawn17("B", "done", 7, T1, 7, "6 239x63"),
+           drawn17("C", "done", 7, T1, 7, "7 250x63"))
+rw.observe("m1", e, now=101.0, focus=T2)
+check("sdone-drawn-by-a-popup-window", st(e) == {"A": "idle", "B": "done", "C": "done"}, st(e))
+rw.windows = {}
+check("sdone-drawn-mark-kept", st(rw.apply(e)) == {"A": "idle", "B": "done", "C": "done"}, st(e))
+rc68 = sb.Recency(persist=False, now=100.0)
+rc68.saw_window(W)
+check("sdone-drawn-in-cached-rows", st(rc68.apply(ents17("m1", 1, drawn17("A", "done", 7, T1, 7, "7 239x63"))))
+      == {"A": "idle"})
+# Rows from the cache are only applied, never observed: evidence counts there only for the seq it is
+# for, never for a row at another (its pane closed and the id came back, after a server restart).
+rc68.seen = {"m1": {"A": [50, 100.0, 0, 50, 50, 50], "B": [3, 100.0, 0, 3, 3, 3]}}
+check("sdone-evidence-for-another-seq-no", st(rc68.apply(ents17("m1", 1, ag17("A", "done", 3, T1, 3),
+                                                                ag17("B", "done", 3, T1, 3)))) == {"A": "done", "B": "idle"})
+# On disk: the evidence is a sixth field, loaded again. A file from before it (5 fields) loads as it
+# is and holds no evidence: a done of the server's that its first read counted as seen stays done.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    saved68 = sb.STATE_DIR
+    sb.STATE_DIR = d
+    try:
+        r68 = sb.Recency(now=100.0)
+        r68.observe("m1", ents17("m1", 1, ag17("A", "working", 5, T1)), now=100.0, focus=T2)
+        e = ents17("m1", 1, ag17("A", "done", 7, T1, 7))
+        r68.observe("m1", e, now=101.0, focus=T2)
+        r68.ack_tab("m1", T1, e)
+        rec68 = json.load(open(os.path.join(d, "recency.json")))["machines"]["m1"]["A"]
+        check("sdone-evidence-on-disk", rec68[0] == 7 and rec68[5:] == [7], rec68)
+        e = ents17("m1", 1, ag17("A", "done", 7, T1, 7))
+        check("sdone-evidence-loaded", st(sb.Recency(now=200.0).apply(e)) == {"A": "idle"}, st(e))
+        write_json(os.path.join(d, "recency.json"), {"v": 2, "machines": {"m1": {"A": [7, 100.0, 0, 7, 7]}},
+                                                     "focus": {"m1": T1}, "windows": {}, "read": {"m1": 100.0}})
+        old68 = sb.Recency(now=300.0)
+        e = ents17("m1", 1, ag17("A", "done", 7, T1, 7))
+        check("sdone-old-file-loads-as-it-is", old68.seen == {"m1": {"A": [7, 100.0, 0, 7, 7]}}, old68.seen)
+        check("sdone-old-file-no-evidence", st(old68.apply(e)) == {"A": "done"}, st(e))
+        old68.observe("m1", e, now=300.0, focus=T1)
+        check("sdone-old-file-no-evidence-on-reread", st(e) == {"A": "done"}, st(e))
+        check("sdone-old-record-takes-evidence", old68.ack_tab("m1", T1, e) is True
+              and old68.seen["m1"]["A"][5:] == [7] and st(old68.apply(e)) == {"A": "idle"}, old68.seen)
+        # A reader that never writes (--watch --json) takes the evidence a popup saves later.
+        os.remove(os.path.join(d, "recency.json"))
+
+        def ents68(status, seq, compl=None):
+            return sb.entries_from(snap17(T2, ag17("A", status, seq, T1, compl)), "", "here", 0)
+
+        writer68 = sb.Recency(now=100.0)
+        writer68.observe("", ents68("working", 1), now=100.0, focus=T2)
+        writer68.observe("", ents68("done", 2, 2), now=101.0, focus=T2)
+        reader68 = sb.Recency(now=150.0, readonly=True)
+        e = ents68("done", 2, 2)
+        reader68.observe("", e, now=150.0, focus=T2)
+        check("sdone-reader-starts-done", st(e) == {"A": "done"}, st(e))
+        lag68 = sb.Recency(now=160.0, readonly=True)  # another reader, that will stay at seq 2
+        e2 = ents68("done", 2, 2)
+        lag68.observe("", e2, now=160.0, focus=T2)
+        writer68.ack_tab("", T1, ents68("done", 2, 2))
+        check("sdone-reader-adopts-the-evidence", reader68.adopt_saved() is True and st(reader68.apply(e)) == {"A": "idle"},
+              st(e))
+        # The popup moves on to newer work (seq 4) and picks it: that evidence is not for seq 2.
+        writer68.observe("", ents68("working", 3), now=102.0, focus=T2)
+        writer68.observe("", ents68("done", 4, 4), now=103.0, focus=T2)
+        writer68.ack_tab("", T1, ents68("done", 4, 4))
+        lag68.adopt_saved()
+        check("sdone-reader-adopts-only-at-the-same-seq", st(lag68.apply(e2)) == {"A": "done"}, (st(e2), lag68.seen))
+    finally:
+        sb.STATE_DIR = saved68
+# In the popup: the rows and the header follow Enter and a --goto pick (the picks file it takes in),
+# and the popup opened on a tab counts what is in it.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    saved68l = sb.STATE_DIR
+    sb.STATE_DIR = d
+    try:
+        box68 = {"id": "m1", "label": "box1"}
+        reads68 = {"snap": snap17(T2, ag17("A", "working", 1, T1), ag17("B", "working", 1, T2))}
+        lv68 = sb.Live([box68], [], fetch=lambda m="", t=None, i=None: reads68["snap"], cache=False,
+                       recency=sb.Recency(now=100.0))
+        lv68.refresh_remote(0, box68)
+        reads68["snap"] = snap17(T2, ag17("A", "done", 2, T1, 2), ag17("B", "done", 3, T2, 3))
+        lv68.refresh_remote(0, box68)
+        check("sdone-live-starts-done", st(lv68.entries()) == {"A": "done", "B": "done"}
+              and "2 done" in lv68.text().split("\n", 1)[0], lv68.text())
+        lv68.recency.ack_tab("m1", T1, lv68.entries())  # Enter on A's row
+        lv68.reapply()
+        check("sdone-live-enter", st(lv68.entries()) == {"A": "idle", "B": "done"}, st(lv68.entries()))
+        sb.append_pick(sb.pick_line("m1", T2, sb.entries_from(reads68["snap"], "m1", "box1", 1)))
+        took68 = lv68.take_picks()
+        lv68.reapply()
+        check("sdone-live-goto-pick", took68 and st(lv68.entries()) == {"A": "idle", "B": "idle"}
+              and "done" not in lv68.text().split("\n", 1)[1], lv68.text())
+        lv68.refresh_remote(0, box68)
+        check("sdone-live-stays-seen", st(lv68.entries()) == {"A": "idle", "B": "idle"}, st(lv68.entries()))
+    finally:
+        sb.STATE_DIR = saved68l
+lvh68 = sb.Live([], sb.entries_from(snap17(T1, ag17("L", "done", 2, T1, 2), ag17("M", "done", 3, T2, 3)), "", "here", 0),
+                cache=False, focus=T1)
+check("sdone-live-popup-on-its-tab", st(lvh68.entries()) == {"L": "idle", "M": "done"}, st(lvh68.entries()))
+
+# The JSON modes, end to end. This machine (focus on t4): p1 drawn by a window the popup was opened
+# from; p2 seen by a popup's Enter (in recency.json); p3 picked with --goto (the picks file); p4 seen
+# only by a first read; p5 picked when it was at an older seq; p6 still working.
+TABS68 = [{"tab_id": "w1:t%d" % n, "label": "t%d" % n, "number": n, "workspace_id": "w1", "custom_label": True}
+          for n in range(1, 7)]
+
+
+def ag68(n, status, seq, compl=None, drawn=None):
+    a = ag17("w1:p%d" % n, status, seq, "w1:t%d" % n, compl)
+    if drawn is not None:
+        a["tokens"] = {sb.DRAWN_TOKEN: drawn}
+    return a
+
+
+def snap68(p5_seq=5, p6=("working", 6, None)):
+    s = snap([pane("w1:p%d" % n, "w1:t%d" % n) for n in range(1, 7)],
+             [ag68(1, "done", 5, 5, "5 100x30")] + [ag68(n, "done", 5, 5) for n in (2, 3, 4)]
+             + [ag68(5, "done", p5_seq, p5_seq), ag68(6, *p6)], tabs=TABS68)
+    s["focused_tab_id"] = "w1:t4"
+    return s
+
+
+def status68(doc):
+    return {r["id"].split("|")[2]: r["status"] for r in (doc or {}).get("rows", []) if r["kind"] == "agent"}
+
+
+WANT68 = {"w1:p1": "idle", "w1:p2": "idle", "w1:p3": "idle", "w1:p4": "done", "w1:p5": "done", "w1:p6": "working"}
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    state68 = os.path.join(d, "state")
+    os.makedirs(state68)
+    write_json(os.path.join(state68, "recency.json"), {
+        "v": 2, "focus": {"": "w1:t4"}, "windows": {"100x30": _time.time()}, "read": {"": 50.0},
+        "machines": {"": {"w1:p2": [5, 50.0, 0, 5, 5, 5], "w1:p4": [5, 50.0, 0, 5, 5], "w1:p5": [5, 50.0, 0, 5, 5]}}})
+    saved68j = sb.STATE_DIR
+    sb.STATE_DIR = state68
+    try:
+        sb.append_pick(sb.pick_line("", "w1:t3", sb.entries_from(snap68(), "", "here", 0)))
+        sb.append_pick(sb.pick_line("", "w1:t5", sb.entries_from(snap68(p5_seq=4), "", "here", 0)))
+    finally:
+        sb.STATE_DIR = saved68j
+    write_json(os.path.join(d, "machines.json"), [])
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": snap68()}})
+    before68 = tree_of(state68)
+    env = env62(d, HERDR_PLUGIN_STATE_DIR=state68)
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=env, timeout=30)
+    try:
+        one68 = json.loads(r.stdout.decode("utf-8"))
+    except ValueError:
+        one68 = None
+    check("sdone-rows-json", r.returncode == 0 and status68(one68) == WANT68, status68(one68))
+    check("sdone-rows-json-writes-nothing", tree_of(state68) == before68, sorted(set(tree_of(state68)) ^ set(before68)))
+    w68 = watch62(env, stdin=subprocess.PIPE)
+    lines68 = JsonLines(w68)
+    try:
+        first68 = lines68.until(lambda x: True, 10)
+        check("sdone-watch-json", status68(first68) == WANT68, status68(first68))
+        # The reader says p6 was picked while it works, then p4: p4 is seen; p6's next piece of work
+        # (done at seq 7) is not.
+        w68.stdin.write(b'{"ack": "|a|w1:p6|w1:t6"}\n{"ack": "|a|w1:p4|w1:t4"}\n')
+        w68.stdin.flush()
+        acked68 = lines68.until(lambda x: status68(x).get("w1:p4") == "idle", 5)
+        check("sdone-watch-stdin-ack", acked68 is not None and status68(acked68) == dict(WANT68, **{"w1:p4": "idle"}),
+              status68(lines68.docs[-1] if lines68.docs else None))
+        write_json(os.path.join(d, "local.json"), {"result": {"snapshot": snap68(p6=("done", 7, 7))}})
+        later68 = lines68.until(lambda x: status68(x).get("w1:p6") != "working", 5)
+        lines68.pump(0.6)
+        check("sdone-watch-ack-for-older-work", later68 is not None and status68(later68)["w1:p6"] == "done"
+              and status68(lines68.docs[-1])["w1:p6"] == "done" and status68(lines68.docs[-1])["w1:p4"] == "idle",
+              status68(later68))
+    finally:
+        rc68, _err = end62(w68)
+    check("sdone-watch-writes-nothing", rc68 == 0 and tree_of(state68) == before68,
+          (rc68, sorted(set(tree_of(state68)) ^ set(before68))))
+
+# Plain --rows takes this machine's focused tab as in front of you, as the popup does, but nobody may be
+# looking at it (run over ssh, say): a done of the server's there gets no evidence. It stays done, and
+# recency.json, which the popup and the JSON modes read later, holds none for it.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    state68r = os.path.join(d, "state")
+    write_json(os.path.join(d, "machines.json"), [])
+    s68r = snap([pane("w1:p1")], [ag17("w1:p1", "done", 5, "w1:t1", 5)])
+    s68r["focused_tab_id"] = "w1:t1"
+    write_json(os.path.join(d, "local.json"), {"result": {"snapshot": s68r}})
+    env = env62(d, HERDR_PLUGIN_STATE_DIR=state68r)
+    rt = subprocess.run([sys.executable, str(TOOL), "--rows"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, universal_newlines=True, env=env, timeout=30)
+    line68r = next((x for x in rt.stdout.splitlines() if x.startswith("|a|w1:p1|")), "")
+    try:
+        rec68r = json.load(open(os.path.join(state68r, "recency.json")))["machines"][""]["w1:p1"]
+    except (OSError, ValueError, KeyError) as exc:
+        rec68r = repr(exc)
+    check("sdone-plain-rows-records-no-evidence", rt.returncode == 0 and "done" in line68r
+          and isinstance(rec68r, list) and len(rec68r) == 5, (line68r, rec68r))
+    r = subprocess.run([sys.executable, str(TOOL), "--rows", "--json"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                       stderr=subprocess.DEVNULL, env=env, timeout=30)
+    try:
+        after68r = json.loads(r.stdout.decode("utf-8"))
+    except ValueError:
+        after68r = None
+    check("sdone-plain-rows-then-json-still-done", status68(after68r) == {"w1:p1": "done"}, status68(after68r))
+
 # The end of the suite gets a limit too: a thread or a child left behind could hold the exit.
 block("end of the suite")
 if FAILS:
