@@ -1,7 +1,8 @@
 # The rows as JSON, for other programs
 
 Switchboard can hand its rows to another program, such as a small floating window or a status
-bar, and take a click back as if it were Enter in the popup. Three commands do it:
+bar, and take a click back as if it were Enter in the popup. Three commands do it, and a fourth
+shows a row's last lines:
 
 | Command | What it does |
 | --- | --- |
@@ -34,7 +35,8 @@ have them. When neither is set and herdr has a directory for this plugin, these 
 take both from herdr's layout: `$XDG_CONFIG_HOME/herdr/plugins/config/trustxai.switchboard` and
 `$XDG_STATE_HOME/herdr/plugins/trustxai.switchboard` (`~/.config` and `~/.local/state` when the
 XDG variables are not set). So they use the popup's `config.toml` (refresh intervals, labels, the
-jump's keys) and the popup's record of what you have seen. They keep that to themselves: the
+jump's keys) and the popup's record of what you have seen. `--preview` takes the popup's
+`config.toml` the same way. They keep that to themselves: the
 programs they start do not get those variables. Set the variables to use other directories.
 
 **They do not change the popup's state.** Only the popup writes `recency.json`, its record of
@@ -268,15 +270,16 @@ Prints the last lines of that row's pane, as the popup's preview shows them: tex
 color codes, for a program to show, never to parse. It is the popup's own preview command, so a
 program shows the same lines.
 
-- `FZF_PREVIEW_LINES` in its environment says how many lines are wanted (40 when unset). It reads
-  twice that many from the pane, drops Claude Code's input box and status line from the end, and
-  prints the rest, so it can print more lines than asked: show the end of the text.
-- It always exits 0. When the pane cannot be read, it prints one line that says so, in the
-  configured language, and a row id that is not a row prints nothing.
-- A row of another machine is read on that machine, as in the popup, which takes up to a few
-  seconds. Give it a time limit of your own.
-- Unlike the three commands above, it does not take the popup's directories from herdr's layout
-  outside herdr: it reads `config.toml` from `HERDR_PLUGIN_CONFIG_DIR`, else
-  `$XDG_CONFIG_HOME/herdr-switchboard`. The config only changes its language and how it reaches other
-  machines.
+- `FZF_PREVIEW_LINES` in its environment says how many lines are wanted (40 when unset, or when
+  it is not a positive whole number). It reads twice that many from the pane, drops Claude Code's
+  input box and status line from the end, and prints the rest, so it can print more lines than
+  asked: show the end of the text.
+- It exits 0. When the pane cannot be read (it closed, or its machine does not answer), it prints
+  one line that says so, in the configured language. An id that is not a row id prints nothing.
+- A row of another machine is read on that machine, as in the popup: usually a second or two, but
+  when that machine does not answer over SSH, up to about twice `remote_timeout` plus a few
+  seconds (25 s with the default). Give it a time limit of your own, and stop it with SIGTERM,
+  which also stops the SSH or herdr it is waiting on.
+- Outside herdr it reads the popup's `config.toml`, like the commands above, and nothing of its
+  state. In the popup's own preview, the popup's directories are already the ones in use.
 - `--demo --preview <id>` previews a fixture row.

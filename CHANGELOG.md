@@ -30,7 +30,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for the plugin, so their labels, keys and `done` are the popup's.
 - `switchboard --preview <row id>`, the popup's preview command, is documented for such a program
   in [docs/json.md](docs/json.md): the last lines of a row's pane with their colors, as text to
-  show.
+  show. Run outside the popup, it reads the popup's config, like the commands above, and a
+  `FZF_PREVIEW_LINES` that is not a number counts as the default instead of failing.
 
 ### Fixed
 
