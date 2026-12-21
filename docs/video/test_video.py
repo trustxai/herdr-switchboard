@@ -20,6 +20,7 @@ import sys
 sys.dont_write_bytecode = True  # importing the scripts must leave no __pycache__ in docs/video
 
 import contextlib  # noqa: E402
+import faulthandler  # noqa: E402
 import http.server  # noqa: E402
 import importlib.util  # noqa: E402
 import io  # noqa: E402
@@ -31,6 +32,17 @@ import tempfile  # noqa: E402
 import threading  # noqa: E402
 import traceback  # noqa: E402
 import types  # noqa: E402
+
+# A hang must fail, and say where, well inside CI's job timeout (see tests/test_switchboard.py):
+# past this many seconds faulthandler prints the stack of every thread and ends the process.
+# SWITCHBOARD_TEST_WATCHDOG sets the seconds; 0 turns it off (only here and in tests/test_drawn.py:
+# test_switchboard.py has its own limit per block).
+try:
+    _WATCHDOG = int(os.environ.get("SWITCHBOARD_TEST_WATCHDOG") or 120)
+except ValueError:
+    _WATCHDOG = 120
+if _WATCHDOG > 0:
+    faulthandler.dump_traceback_later(_WATCHDOG, exit=True)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FAILURES = []

@@ -279,7 +279,8 @@ when it exists (see the last section).
 - **`recency.json`**: per machine and agent pane, the last change counter seen, when it was seen,
   its rank among the changes seen together, up to which counter finished work counts as seen,
   and the counter at which herdr last reported it done, plus, once there is one, the counter at which
-  such a done was seen (an optional sixth field, written only by the popup); the rows picked with
+  such a done was seen (an optional sixth field; a plain `--rows` records it only from the hook's
+  drawing or a `--goto` pick, never from the focused tab); the rows picked with
   `--goto` at a counter
   not read yet, with the time of the pick (dropped when the pane closes or after a day); per
   machine, the tab that was focused at

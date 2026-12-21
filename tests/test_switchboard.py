@@ -701,16 +701,25 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     rows_file, stop = os.path.join(d, "rows"), _threading.Event()
     w9a = _threading.Thread(target=sb.watch, args=(lv, sock, rows_file, stop), daemon=True)
     w9a.start()
-    _time.sleep(0.5)
-    posts = [r for r in fz.reqs if r.startswith(b"POST") and b"reload-sync" in r]
+
+    def reloads9a(want, seconds=5.0, settle=0.4):
+        """The reloads, once there are `want` of them (waiting up to `seconds`: a fixed sleep was
+        too short once on a slow runner, macOS with Python 3.9) and `settle` seconds more, so an
+        extra reload still shows."""
+        deadline = _time.time() + seconds
+        while len([r for r in fz.reqs if b"reload-sync" in r]) < want and _time.time() < deadline:
+            _time.sleep(0.05)
+        _time.sleep(settle)
+        return [r for r in fz.reqs if r.startswith(b"POST") and b"reload-sync" in r]
+
+    posts = reloads9a(1)
     check("watch-reloads-when-remote-arrives", len(posts) == 1, len(posts))
     check("watch-tracks-when-lower", posts and b"track-current+reload-sync(cat " in posts[-1])
     check("watch-rows-are-live-text", os.path.exists(rows_file) and open(rows_file).read() == lv.text())
     _time.sleep(0.3)
     check("watch-no-change-no-reload", len([r for r in fz.reqs if b"reload-sync" in r]) == 1)
     data["local"] = snap([pane("w1:p1")], [agent("w1:p1", "done", 2)])
-    _time.sleep(0.4)
-    check("watch-reloads-on-change", len([r for r in fz.reqs if b"reload-sync" in r]) == 2)
+    check("watch-reloads-on-change", len(reloads9a(2)) == 2)
     stop.set()
     w9a.join(5)  # each watch loop is done before its directory goes
     # With a slow local tick (5 s), a machine arriving still reloads at once.
@@ -6775,12 +6784,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
                        stdout=subprocess.PIPE, universal_newlines=True, timeout=30,
                        env=dict(env66p, SWITCHBOARD_RUN_DIR=run66p))
     check("preview-in-the-popup-keeps-its-directories", r.stdout.startswith("could not read the pane"), r.stdout[:120])
-for lines66 in ("", "abc", "0", "-3"):
-    r = subprocess.run([sys.executable, str(TOOL), "--demo", "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
-                       env=dict(os.environ, FZF_PREVIEW_LINES=lines66))
-    check("preview-lines %r" % lines66, r.returncode == 0 and r.stdout.strip() != "" and "Traceback" not in r.stderr,
-          (r.returncode, r.stderr[-200:]))
+# The count herdr is asked for: twice the lines wanted, and the default 40 (so 80) for a value
+# that is empty, not a number or not positive. Not with --demo: the fixtures ignore --lines.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    echo66 = executable(os.path.join(d, "herdr"), '#!/bin/sh\necho "ARGS: $*"\n')
+    env66l = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "XDG_CONFIG", "XDG_STATE",
+                                                                         "SWITCHBOARD_", "FZF_"))}
+    env66l.update(HOME=d, HERDR_BIN_PATH=str(echo66))
+    for lines66, want66 in ((None, "80"), ("", "80"), ("abc", "80"), ("0", "80"), ("-3", "80"), ("7", "14")):
+        r = subprocess.run([sys.executable, str(TOOL), "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
+                           env=dict(env66l) if lines66 is None else dict(env66l, FZF_PREVIEW_LINES=lines66))
+        check("preview-lines %r" % lines66, r.returncode == 0 and "Traceback" not in r.stderr
+              and "pane read w1:p1 --source recent --lines %s --format ansi" % want66 in r.stdout,
+              (r.returncode, r.stdout[:200], r.stderr[-200:]))
 # Lone surrogates from a snapshot cannot break a line: valid UTF-8, valid JSON.
 buf66 = _io.BytesIO()
 sb.write_json_line(buf66, {"x": "a\ud800b"})
