@@ -35,8 +35,12 @@ import types  # noqa: E402
 
 # A hang must fail, and say where, well inside CI's job timeout (see tests/test_switchboard.py):
 # past this many seconds faulthandler prints the stack of every thread and ends the process.
-# SWITCHBOARD_TEST_WATCHDOG sets the seconds; 0 turns it off.
-_WATCHDOG = int(os.environ.get("SWITCHBOARD_TEST_WATCHDOG") or 120)
+# SWITCHBOARD_TEST_WATCHDOG sets the seconds; 0 turns it off (only here and in tests/test_drawn.py:
+# test_switchboard.py has its own limit per block).
+try:
+    _WATCHDOG = int(os.environ.get("SWITCHBOARD_TEST_WATCHDOG") or 120)
+except ValueError:
+    _WATCHDOG = 120
 if _WATCHDOG > 0:
     faulthandler.dump_traceback_later(_WATCHDOG, exit=True)
 

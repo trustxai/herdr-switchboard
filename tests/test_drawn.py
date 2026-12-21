@@ -20,11 +20,11 @@ What it has to get right, and how it fails otherwise:
    never on pane.updated: writing a token emits pane.updated, so that would loop.
 7. The program as herdr runs it: no output, exit 0, whatever the environment.
 """
+import faulthandler
 import fcntl
 import importlib.machinery
 import importlib.util
 import json
-import faulthandler
 import os
 import pathlib
 import socket
@@ -40,8 +40,12 @@ sys.dont_write_bytecode = True
 # this many seconds faulthandler prints the stack of every thread (file, line, function: never a
 # variable) and ends the process. A job of macOS and Python 3.9 hung once on CI and was cancelled
 # with no trace, and its log was gone after the rerun. SWITCHBOARD_TEST_WATCHDOG sets the seconds;
-# 0 turns it off.
-_WATCHDOG = int(os.environ.get("SWITCHBOARD_TEST_WATCHDOG") or 240)
+# 0 turns it off (only here and in docs/video/test_video.py: test_switchboard.py has its own limit
+# per block). The suite takes about a second; it runs after test_switchboard.py in the same job.
+try:
+    _WATCHDOG = int(os.environ.get("SWITCHBOARD_TEST_WATCHDOG") or 90)
+except ValueError:
+    _WATCHDOG = 90
 if _WATCHDOG > 0:
     faulthandler.dump_traceback_later(_WATCHDOG, exit=True)
 ROOT = pathlib.Path(__file__).resolve().parent.parent

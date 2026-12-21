@@ -6782,10 +6782,10 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     env66l = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "XDG_CONFIG", "XDG_STATE",
                                                                          "SWITCHBOARD_", "FZF_"))}
     env66l.update(HOME=d, HERDR_BIN_PATH=str(echo66))
-    for lines66, want66 in (("", "80"), ("abc", "80"), ("0", "80"), ("-3", "80"), ("7", "14")):
+    for lines66, want66 in ((None, "80"), ("", "80"), ("abc", "80"), ("0", "80"), ("-3", "80"), ("7", "14")):
         r = subprocess.run([sys.executable, str(TOOL), "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
-                           env=dict(env66l, FZF_PREVIEW_LINES=lines66))
+                           env=dict(env66l) if lines66 is None else dict(env66l, FZF_PREVIEW_LINES=lines66))
         check("preview-lines %r" % lines66, r.returncode == 0 and "Traceback" not in r.stderr
               and "pane read w1:p1 --source recent --lines %s --format ansi" % want66 in r.stdout,
               (r.returncode, r.stdout[:200], r.stderr[-200:]))
