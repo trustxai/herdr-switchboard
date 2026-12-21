@@ -6775,12 +6775,20 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
                        stdout=subprocess.PIPE, universal_newlines=True, timeout=30,
                        env=dict(env66p, SWITCHBOARD_RUN_DIR=run66p))
     check("preview-in-the-popup-keeps-its-directories", r.stdout.startswith("could not read the pane"), r.stdout[:120])
-for lines66 in ("", "abc", "0", "-3"):
-    r = subprocess.run([sys.executable, str(TOOL), "--demo", "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
-                       env=dict(os.environ, FZF_PREVIEW_LINES=lines66))
-    check("preview-lines %r" % lines66, r.returncode == 0 and r.stdout.strip() != "" and "Traceback" not in r.stderr,
-          (r.returncode, r.stderr[-200:]))
+# The count herdr is asked for: twice the lines wanted, and the default 40 (so 80) for a value
+# that is empty, not a number or not positive. Not with --demo: the fixtures ignore --lines.
+with tempfile.TemporaryDirectory(dir="/tmp") as d:
+    echo66 = executable(os.path.join(d, "herdr"), '#!/bin/sh\necho "ARGS: $*"\n')
+    env66l = {k: v for k, v in os.environ.items() if not k.startswith(("HERDR_", "XDG_CONFIG", "XDG_STATE",
+                                                                         "SWITCHBOARD_", "FZF_"))}
+    env66l.update(HOME=d, HERDR_BIN_PATH=str(echo66))
+    for lines66, want66 in (("", "80"), ("abc", "80"), ("0", "80"), ("-3", "80"), ("7", "14")):
+        r = subprocess.run([sys.executable, str(TOOL), "--preview", "|a|w1:p1|w1:t1"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=30,
+                           env=dict(env66l, FZF_PREVIEW_LINES=lines66))
+        check("preview-lines %r" % lines66, r.returncode == 0 and "Traceback" not in r.stderr
+              and "pane read w1:p1 --source recent --lines %s --format ansi" % want66 in r.stdout,
+              (r.returncode, r.stdout[:200], r.stderr[-200:]))
 # Lone surrogates from a snapshot cannot break a line: valid UTF-8, valid JSON.
 buf66 = _io.BytesIO()
 sb.write_json_line(buf66, {"x": "a\ud800b"})
