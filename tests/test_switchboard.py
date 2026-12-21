@@ -701,16 +701,25 @@ with tempfile.TemporaryDirectory(dir="/tmp") as d:
     rows_file, stop = os.path.join(d, "rows"), _threading.Event()
     w9a = _threading.Thread(target=sb.watch, args=(lv, sock, rows_file, stop), daemon=True)
     w9a.start()
-    _time.sleep(0.5)
-    posts = [r for r in fz.reqs if r.startswith(b"POST") and b"reload-sync" in r]
+
+    def reloads9a(want, seconds=5.0, settle=0.4):
+        """The reloads, once there are `want` of them (waiting up to `seconds`: a fixed sleep was
+        too short once on a slow runner, macOS with Python 3.9) and `settle` seconds more, so an
+        extra reload still shows."""
+        deadline = _time.time() + seconds
+        while len([r for r in fz.reqs if b"reload-sync" in r]) < want and _time.time() < deadline:
+            _time.sleep(0.05)
+        _time.sleep(settle)
+        return [r for r in fz.reqs if r.startswith(b"POST") and b"reload-sync" in r]
+
+    posts = reloads9a(1)
     check("watch-reloads-when-remote-arrives", len(posts) == 1, len(posts))
     check("watch-tracks-when-lower", posts and b"track-current+reload-sync(cat " in posts[-1])
     check("watch-rows-are-live-text", os.path.exists(rows_file) and open(rows_file).read() == lv.text())
     _time.sleep(0.3)
     check("watch-no-change-no-reload", len([r for r in fz.reqs if b"reload-sync" in r]) == 1)
     data["local"] = snap([pane("w1:p1")], [agent("w1:p1", "done", 2)])
-    _time.sleep(0.4)
-    check("watch-reloads-on-change", len([r for r in fz.reqs if b"reload-sync" in r]) == 2)
+    check("watch-reloads-on-change", len(reloads9a(2)) == 2)
     stop.set()
     w9a.join(5)  # each watch loop is done before its directory goes
     # With a slow local tick (5 s), a machine arriving still reloads at once.
